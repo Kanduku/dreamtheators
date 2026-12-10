@@ -37,6 +37,14 @@ async function text(to, body) {
   }
 }
 
+async function template(to, name = 'hello_world', languageCode = 'en_US') {
+  return callApi({
+    to,
+    type: 'template',
+    template: { name, language: { code: languageCode } },
+  });
+}
+
 const markRead = (messageId) => callApi({ status: 'read', message_id: messageId });
 
 /** Up to 3 quick-reply buttons. Titles max 20 chars. */
@@ -65,4 +73,4 @@ const list = (to, { header, body, footer, button, title, rows }) => callApi({
   },
 });
 
-module.exports = { text, buttons, list, markRead };
+module.exports = { text, template, buttons, list, markRead };

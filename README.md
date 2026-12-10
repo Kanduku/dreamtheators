@@ -54,6 +54,16 @@ Note: bookings are written to local disk. On Render's free tier the disk is wipe
 - Click **Verify and save**, then subscribe to the **messages** field.
 - Set the app to **Live** mode, otherwise real customer messages are not delivered.
 
+## Test the hello_world template
+
+Fill `WHATSAPP_TOKEN` and `PHONE_NUMBER_ID` in `.env`, then run:
+
+```powershell
+npm run send-template
+```
+
+The test is sent to `OWNER_PHONE`. `hello_world` must be approved and available on the WhatsApp number.
+
 ## Customising
 
 - Prices, slots, add-ons, wording: `src/data/content.js`
