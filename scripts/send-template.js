@@ -6,7 +6,7 @@ const wa = require('../src/services/whatsapp');
 const to = process.argv[2] || config.ownerPhone;
 
 if (!to) {
-  console.error('Missing recipient. Set OWNER_PHONE or run: npm run send-template -- 919505395959');
+  console.error('Missing recipient. Set OWNER_PHONE or run: npm run send-template -- 916305038884');
   process.exit(1);
 }
 
@@ -16,9 +16,10 @@ if (!config.whatsappToken || !config.phoneNumberId) {
 }
 
 wa.template(to, 'hello_world', 'en_US').then((result) => {
-  if (!result?.messages?.[0]?.id) {
+  const messageId = result?.data?.messages?.[0]?.id;
+  if (!result?.ok || !messageId) {
     console.error('Template send failed. Check the API error above.');
     process.exit(1);
   }
-  console.log(`Template sent to ${to}. Message ID: ${result.messages[0].id}`);
+  console.log(`Template sent to ${to}. Message ID: ${messageId}`);
 });

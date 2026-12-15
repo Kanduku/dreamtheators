@@ -26,7 +26,8 @@ test/app.test.js      npm test
 npm install
 cp .env.example .env      # fill in the values
 npm start                 # http://localhost:3000
-npm test
+npm test                  # unit tests
+node scripts/check-secrets.js  # fails if a token is committed
 ```
 
 Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
@@ -36,16 +37,25 @@ Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 1. developers.facebook.com → your app → **WhatsApp → API Setup**: copy the **Phone number ID** → `PHONE_NUMBER_ID`.
 2. Create a permanent token: Business Settings → **System users** → add user → assign your app + WhatsApp account → generate token with `whatsapp_business_messaging` and `whatsapp_business_management` → `WHATSAPP_TOKEN`.
 3. App Settings → Basic → **App secret** → `APP_SECRET`.
-4. Choose any `VERIFY_TOKEN` string.
+4. Choose any `VERIFY_TOKEN` string and copy the App secret from **App Settings → Basic** into `APP_SECRET`. Webhook signatures are enforced: requests without a valid `X-Hub-Signature-256` get 401.
+5. Set `GRAPH_VERSION` to a version Meta still supports (for example `v25.0`).
 
 ## 3. Deploy
 
 **Render (free):** push this folder to GitHub → New → Web Service (or Blueprint, it reads `render.yaml`) → set the env vars → deploy.
+
+Required env vars: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`.
+Optional: `GRAPH_VERSION`, `OWNER_PHONE`, `DATA_DIR`, `BOOKING_WEBHOOK_URL`.
+
+In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start if any required var is missing. Set `STRICT_CONFIG=false` only as a temporary override.
+
 Free instances sleep when idle; use a paid plan for a live business number.
 
 **Railway / any VPS / Docker:** `docker build -t dt-bot . && docker run -p 3000:3000 --env-file .env dt-bot`
 
-Note: bookings are written to local disk. On Render's free tier the disk is wiped on redeploy, so rely on the `OWNER_PHONE` alert (or attach a persistent disk / database).
+Bookings are appended to `DATA_DIR/bookings.jsonl` and sessions to `DATA_DIR/sessions.json`. On Render's free tier the disk is wiped on redeploy, so set `BOOKING_WEBHOOK_URL` to mirror every booking to an external store (Make/n8n/Sheets/database webhook). The exporter retries three times and keeps the local copy as a fallback.
+
+`GET /health` reports uptime, app version, config flags and simple counters (`messagesIn`, `deliveryFailures`, `apiFailures`, `bookings`) without exposing secrets. Logs mask customer phone numbers.
 
 ## 4. Connect the webhook (the screen in your screenshot)
 

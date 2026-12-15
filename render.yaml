@@ -7,6 +7,10 @@ services:
     startCommand: npm start
     healthCheckPath: /health
     envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GRAPH_VERSION
+        value: v25.0
       - key: VERIFY_TOKEN
         sync: false
       - key: WHATSAPP_TOKEN
@@ -16,4 +20,6 @@ services:
       - key: APP_SECRET
         sync: false
       - key: OWNER_PHONE
+        sync: false
+      - key: BOOKING_WEBHOOK_URL
         sync: false

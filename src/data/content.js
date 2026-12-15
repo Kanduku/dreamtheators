@@ -1,7 +1,7 @@
 // Single source of truth for everything Dream Theaters sells.
 // WhatsApp formatting: *bold*  _italic_  (markdown headers/tables are not supported).
 const LINE = '━━━━━━━━━━━━━━━━━━';
-const CONTACT_PHONE = '+91 95053 95959';
+const CONTACT_PHONE = '+91 63050 38884';
 const CONTACT = `📞 WhatsApp / Call: *${CONTACT_PHONE}*`;
 const EXTRA_GUEST_PRICE = 200;
 const fmt = (n) => '₹' + n.toLocaleString('en-IN');
@@ -32,6 +32,22 @@ const addons = [
   ['Customize Your Name with LED Letters', 199], ['Cold Fire (4 PCS)', 1500], ['Candle Path', 299],
   ['Candle Light Theme in Theatre', 599], ['Blind Fold', 99], ['1.5 Hours – S-1 with Editing', 1999],
 ];
+
+/** Match free-text add-ons against the catalogue and total the known items. */
+function priceAddons(value) {
+  const text = String(value || '').toLowerCase();
+  if (!text || /^(no|none|nope|skip|nothing)$/i.test(text.trim())) return { items: [], total: 0 };
+
+  const items = [];
+  for (const [name, price] of addons) {
+    const needle = name.toLowerCase();
+    const shortNeedle = needle.split(' ').slice(0, 3).join(' ');
+    if (text.includes(needle) || (shortNeedle !== needle && text.includes(shortNeedle))) {
+      items.push({ name, price });
+    }
+  }
+  return { items, total: items.reduce((sum, item) => sum + item.price, 0) };
+}
 
 const CUSTOM_DECOR_FROM = 9999;
 
@@ -83,5 +99,5 @@ const menuRows = [
 
 module.exports = {
   LINE, CONTACT, CONTACT_PHONE, EXTRA_GUEST_PRICE, fmt,
-  packages, theatres, addons, text, menuRows, estimate,
+  packages, theatres, addons, text, menuRows, estimate, priceAddons,
 };

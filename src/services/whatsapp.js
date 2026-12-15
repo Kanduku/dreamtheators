@@ -1,40 +1,75 @@
 const config = require('../config');
+const metrics = require('./metrics');
+
+const MAX_ATTEMPTS = 3;
+const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 
 const url = () => `https://graph.facebook.com/${config.graphVersion}/${config.phoneNumberId}/messages`;
 
-async function callApi(payload) {
+async function callApi(payload, attempt = 1) {
+  if (!config.phoneNumberId || !config.whatsappToken) {
+    metrics.inc('apiFailures');
+    console.error('[whatsapp] WHATSAPP_TOKEN or PHONE_NUMBER_ID is not configured');
+    return { ok: false, error: 'not_configured' };
+  }
+
   try {
-    const res = await fetch(url(), {
+    const response = await fetch(url(), {
       method: 'POST',
       headers: { Authorization: `Bearer ${config.whatsappToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ messaging_product: 'whatsapp', ...payload }),
       signal: AbortSignal.timeout(15000),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) console.error('[whatsapp] API error', res.status, JSON.stringify(data));
-    return data;
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      const detail = data.error?.code ? ` (code ${data.error.code}: ${data.error.message})` : '';
+      if (RETRYABLE.has(response.status) && attempt < MAX_ATTEMPTS) {
+        console.warn(`[whatsapp] ${response.status}${detail} - retry ${attempt}/${MAX_ATTEMPTS - 1}`);
+        await new Promise((resolve) => setTimeout(resolve, 300 * 2 ** (attempt - 1)));
+        return callApi(payload, attempt + 1);
+      }
+      metrics.inc('apiFailures');
+      console.error('[whatsapp] API error', response.status, detail || JSON.stringify(data));
+      return { ok: false, status: response.status, data };
+    }
+
+    return { ok: true, data };
   } catch (err) {
+    if (attempt < MAX_ATTEMPTS) {
+      console.warn(`[whatsapp] request failed: ${err.message} - retry ${attempt}/${MAX_ATTEMPTS - 1}`);
+      await new Promise((resolve) => setTimeout(resolve, 300 * 2 ** (attempt - 1)));
+      return callApi(payload, attempt + 1);
+    }
+    metrics.inc('apiFailures');
     console.error('[whatsapp] request failed:', err.message);
-    return null;
+    return { ok: false, error: err.message };
   }
 }
 
 // WhatsApp text limit is 4096 chars; split on line breaks if needed.
 function chunk(body, max = 3800) {
   if (body.length <= max) return [body];
-  const parts = []; let cur = '';
+  const parts = [];
+  let current = '';
   for (const line of body.split('\n')) {
-    if ((cur + '\n' + line).length > max) { parts.push(cur); cur = line; }
-    else cur = cur ? cur + '\n' + line : line;
+    if ((current + '\n' + line).length > max) {
+      parts.push(current);
+      current = line;
+    } else {
+      current = current ? `${current}\n${line}` : line;
+    }
   }
-  if (cur) parts.push(cur);
+  if (current) parts.push(current);
   return parts;
 }
 
 async function text(to, body) {
+  const results = [];
   for (const part of chunk(body)) {
-    await callApi({ to, type: 'text', text: { body: part, preview_url: false } });
+    results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }));
   }
+  return { ok: results.every((result) => result.ok), results };
 }
 
 async function template(to, name = 'hello_world', languageCode = 'en_US') {
@@ -49,7 +84,8 @@ const markRead = (messageId) => callApi({ status: 'read', message_id: messageId 
 
 /** Up to 3 quick-reply buttons. Titles max 20 chars. */
 const buttons = (to, body, list) => callApi({
-  to, type: 'interactive',
+  to,
+  type: 'interactive',
   interactive: {
     type: 'button',
     body: { text: body },
@@ -59,18 +95,25 @@ const buttons = (to, body, list) => callApi({
 
 /** List message, up to 10 rows. Row title max 24 chars. */
 const list = (to, { header, body, footer, button, title, rows }) => callApi({
-  to, type: 'interactive',
+  to,
+  type: 'interactive',
   interactive: {
     type: 'list',
     ...(header && { header: { type: 'text', text: header } }),
     body: { text: body },
-    ...(footer && { footer: { text: footer } }),
+    ...(footer && { footer: { type: 'text', text: footer } }),
     action: {
       button: button.slice(0, 20),
-      sections: [{ title: (title || 'Options').slice(0, 24),
-        rows: rows.map((r) => ({ id: r.id, title: r.title.slice(0, 24), ...(r.description && { description: r.description.slice(0, 72) }) })) }],
+      sections: [{
+        title: (title || 'Options').slice(0, 24),
+        rows: rows.map((r) => ({
+          id: r.id,
+          title: r.title.slice(0, 24),
+          ...(r.description && { description: r.description.slice(0, 72) }),
+        })),
+      }],
     },
   },
 });
 
-module.exports = { text, template, buttons, list, markRead };
+module.exports = { text, template, buttons, list, markRead, callApi };
