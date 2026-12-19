@@ -2,7 +2,7 @@ const counters = {
   messagesIn: 0,
   deliveryFailures: 0,
   apiFailures: 0,
-  bookings: 0,
+  messages: 0, // "leave a message" submissions saved
 };
 
 const inc = (key, amount = 1) => {

@@ -1,7 +1,7 @@
 {
-  "name": "dream-theaters-whatsapp-bot",
+  "name": "personal-whatsapp-bot",
   "version": "1.0.0",
-  "description": "WhatsApp Cloud API chatbot for Dream Theaters - packages, slots, add-ons and guided booking",
+  "description": "WhatsApp Cloud API personal assistant chatbot - about, projects, contact and message collection",
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
@@ -9,7 +9,9 @@
     "test": "node --test test/*.test.js",
     "send-template": "node scripts/send-template.js"
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "license": "UNLICENSED",
   "dependencies": {
     "dotenv": "^16.4.5",

@@ -6,20 +6,20 @@ const metrics = require('./metrics');
 let writeQueue = Promise.resolve();
 let warned = false;
 
-async function writeLocal(booking) {
+async function writeLocal(record) {
   await fs.promises.mkdir(config.dataDir, { recursive: true });
   await fs.promises.appendFile(
-    path.join(config.dataDir, 'bookings.jsonl'),
-    JSON.stringify(booking) + '\n',
+    path.join(config.dataDir, 'messages.jsonl'),
+    JSON.stringify(record) + '\n',
     'utf8',
   );
 }
 
-async function postToSink(booking) {
-  const response = await fetch(config.bookingWebhookUrl, {
+async function postToSink(record) {
+  const response = await fetch(config.messageWebhookUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(booking),
+    body: JSON.stringify(record),
     signal: AbortSignal.timeout(10000),
   });
   if (!response.ok) throw new Error(`sink returned ${response.status}`);
@@ -36,34 +36,34 @@ async function withRetry(task, attempts = 3) {
   }
 }
 
-/** Append a booking locally and, when configured, mirror it to an external store. */
-async function saveBooking(booking) {
+/** Append a message locally and, when configured, mirror it to an external store. */
+async function saveMessage(record) {
   let localOk = false;
   let sinkOk = true;
 
-  const job = writeQueue.then(() => writeLocal(booking));
+  const job = writeQueue.then(() => writeLocal(record));
   writeQueue = job.catch(() => {});
   try {
     await job;
     localOk = true;
   } catch (err) {
-    console.error('[bookings] could not save locally:', err.message);
+    console.error('[messages] could not save locally:', err.message);
   }
 
-  if (config.bookingWebhookUrl) {
+  if (config.messageWebhookUrl) {
     try {
-      await withRetry(() => postToSink(booking));
+      await withRetry(() => postToSink(record));
     } catch (err) {
       sinkOk = false;
-      console.error('[bookings] could not save to external sink:', err.message);
+      console.error('[messages] could not save to external sink:', err.message);
     }
   } else if (!warned && config.isProduction) {
     warned = true;
-    console.warn('[bookings] BOOKING_WEBHOOK_URL not set - bookings only exist on local disk');
+    console.warn('[messages] MESSAGE_WEBHOOK_URL not set - messages only exist on local disk');
   }
 
-  if (localOk || sinkOk) metrics.inc('bookings');
+  if (localOk || sinkOk) metrics.inc('messages');
   return localOk && sinkOk;
 }
 
-module.exports = { saveBooking };
+module.exports = { saveMessage };

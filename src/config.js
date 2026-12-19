@@ -16,7 +16,8 @@ const config = {
   graphVersion: process.env.GRAPH_VERSION || 'v25.0',
   ownerPhone: normalizePhone(process.env.OWNER_PHONE),
   dataDir: process.env.DATA_DIR || './data-store',
-  bookingWebhookUrl: process.env.BOOKING_WEBHOOK_URL || '',
+  // Where to POST incoming "leave a message" submissions (Make/n8n/Sheets/DB webhook).
+  messageWebhookUrl: process.env.MESSAGE_WEBHOOK_URL || process.env.BOOKING_WEBHOOK_URL || '',
 };
 
 config.missing = ['verifyToken', 'whatsappToken', 'phoneNumberId', 'appSecret'].filter((k) => !config[k]);

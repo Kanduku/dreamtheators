@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: dream-theaters-whatsapp-bot
+    name: personal-whatsapp-bot
     runtime: node
     plan: free
     buildCommand: npm install
@@ -21,5 +21,5 @@ services:
         sync: false
       - key: OWNER_PHONE
         sync: false
-      - key: BOOKING_WEBHOOK_URL
+      - key: MESSAGE_WEBHOOK_URL
         sync: false

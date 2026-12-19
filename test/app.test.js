@@ -7,7 +7,6 @@ const crypto = require('node:crypto');
 const { createApp } = require('../src/app');
 const C = require('../src/data/content');
 const { keywordIntent } = require('../src/services/bot');
-const { parseBookingDate, isSlotPast } = require('../src/utils/date');
 const { maskPhone } = require('../src/utils/format');
 
 let server, base;
@@ -42,19 +41,19 @@ test('POST /webhook accepts valid signature', async () => {
   assert.equal(r.status, 200);
 });
 
-test('price estimate follows package rules', () => {
-  const [swecha, anandha, ahladha] = C.packages;
-  assert.deepEqual(C.estimate(swecha, 4), { extra: 0, total: 1299 });
-  assert.equal(C.estimate(swecha, 5), null);
-  assert.deepEqual(C.estimate(anandha, 9), { extra: 3, total: 2999 + 600 });
-  assert.deepEqual(C.estimate(ahladha, 14), { extra: 6, total: 4699 + 1200 });
+test('keyword intents map to personal bot actions', () => {
+  assert.equal(keywordIntent('hi'), 'menu');
+  assert.equal(keywordIntent('tell me about you'), 'about');
+  assert.equal(keywordIntent('show your projects'), 'projects');
+  assert.equal(keywordIntent('how can I contact you'), 'contact');
+  assert.equal(keywordIntent('I want to leave a message'), 'message');
 });
 
-test('keyword intents', () => {
-  assert.equal(keywordIntent('hi'), 'menu');
-  assert.equal(keywordIntent('what is the price'), 'packages');
-  assert.equal(keywordIntent('show slots'), 'slots');
-  assert.equal(keywordIntent('i want to book'), 'book');
+test('content exposes personal profile and menu', () => {
+  assert.equal(typeof C.PROFILE.ownerName, 'string');
+  assert.ok(C.menuRows.some((r) => r.id === 'about'));
+  assert.ok(C.menuRows.some((r) => r.id === 'message'));
+  assert.match(C.text.about(), /ABOUT/);
 });
 
 test('health reports configuration flags without exposing secrets', async () => {
@@ -64,24 +63,7 @@ test('health reports configuration flags without exposing secrets', async () => 
   assert.equal(body.status, 'ok');
   assert.equal(typeof body.config.appSecret, 'boolean');
   assert.equal(typeof body.metrics.messagesIn, 'number');
-});
-
-test('booking dates must be real and in the future', () => {
-  const future = new Date();
-  future.setFullYear(future.getFullYear() + 1);
-  const label = future.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
-  assert.ok(parseBookingDate(label));
-  assert.equal(parseBookingDate('25 Dec 2020'), null);
-  assert.equal(parseBookingDate('not a date'), null);
-  assert.equal(isSlotPast('2020-01-01', '11:00 AM – 12:30 PM'), true);
-  assert.equal(isSlotPast('2999-01-01', '11:00 AM – 12:30 PM'), false);
-});
-
-test('known add-ons are priced from free text', () => {
-  const priced = C.priceAddons('Fog Effect, HBD LED Letters');
-  assert.equal(priced.items.length, 2);
-  assert.equal(priced.total, 499 + 99);
-  assert.deepEqual(C.priceAddons('none'), { items: [], total: 0 });
+  assert.equal(typeof body.metrics.messages, 'number');
 });
 
 test('phone numbers are masked in logs', () => {

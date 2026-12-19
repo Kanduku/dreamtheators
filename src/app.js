@@ -8,7 +8,7 @@ function createApp() {
   // keep the raw body: required to verify Meta's signature
   app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
-  app.get('/', (_req, res) => res.send('Dream Theaters WhatsApp bot is running 🎬'));
+  app.get('/', (_req, res) => res.send('Personal WhatsApp bot is running 🤖'));
   app.get('/health', (_req, res) => res.json({
     status: 'ok',
     uptime: process.uptime(),
