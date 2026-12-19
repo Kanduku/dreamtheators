@@ -70,4 +70,22 @@ const menuRows = [
   { id: 'help', title: '❓ Help', description: 'What this bot can do' },
 ];
 
-module.exports = { LINE, PROFILE, text, menuRows };
+function getProfileIssues() {
+  const issues = [];
+  const name = String(PROFILE.ownerName || '').trim();
+  if (!name || /your name/i.test(name)) issues.push('set PROFILE.ownerName');
+  const email = String(PROFILE.contact?.email || '');
+  if (!email || /your@email\.com/i.test(email) || /example\.com/i.test(email)) issues.push('set PROFILE.contact.email');
+  const phone = String(PROFILE.contact?.phone || '');
+  if (!phone || /X{3,}/.test(phone)) issues.push('set PROFILE.contact.phone');
+  const website = String(PROFILE.contact?.website || '');
+  if (!website || /your-website\.com/i.test(website)) issues.push('set PROFILE.contact.website');
+  const placeholderSocial = (PROFILE.socials || []).some((s) => /yourname|example\.com/i.test(String(s.value || '')));
+  if (placeholderSocial) issues.push('update PROFILE.socials links');
+  const placeholderProject = (PROFILE.projects || []).some((p) => /Project One|Project Two|example\.com|Short description/i.test(`${p.name} ${p.desc} ${p.link}`));
+  if (placeholderProject) issues.push('update PROFILE.projects');
+  if (/Your Name/.test(String(PROFILE.about || ''))) issues.push('personalize PROFILE.about');
+  return issues;
+}
+
+module.exports = { LINE, PROFILE, text, menuRows, getProfileIssues };

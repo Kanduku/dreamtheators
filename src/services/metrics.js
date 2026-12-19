@@ -1,5 +1,9 @@
 const counters = {
   messagesIn: 0,
+  messagesHandled: 0,
+  messageFlowCompleted: 0,
+  messageFlowAbandoned: 0,
+  rateLimited: 0,
   deliveryFailures: 0,
   apiFailures: 0,
   messages: 0, // "leave a message" submissions saved
@@ -11,4 +15,8 @@ const inc = (key, amount = 1) => {
 
 const snapshot = () => ({ ...counters });
 
-module.exports = { inc, snapshot };
+const reset = () => {
+  for (const key of Object.keys(counters)) counters[key] = 0;
+};
+
+module.exports = { inc, snapshot, reset };

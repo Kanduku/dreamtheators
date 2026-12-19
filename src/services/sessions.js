@@ -24,9 +24,14 @@ function load() {
 }
 
 function prune() {
+  let changed = false;
   for (const [phone, session] of sessions) {
-    if (Date.now() - session.ts > TTL) sessions.delete(phone);
+    if (Date.now() - session.ts > TTL) {
+      sessions.delete(phone);
+      changed = true;
+    }
   }
+  return changed;
 }
 
 function persist() {
@@ -44,20 +49,25 @@ function persist() {
 
 async function get(phone) {
   load();
-  prune();
+  const pruned = prune();
   const session = sessions.get(phone);
-  if (!session) return null;
+  if (!session) {
+    if (pruned) await persist();
+    return null;
+  }
   if (Date.now() - session.ts > TTL) {
     sessions.delete(phone);
     await persist();
     return null;
   }
   session.ts = Date.now();
+  await persist(); // persist refreshed timestamp so active chats survive restarts
   return session;
 }
 
 async function set(phone, value) {
   load();
+  prune();
   sessions.set(phone, { ...value, ts: Date.now() });
   await persist();
 }

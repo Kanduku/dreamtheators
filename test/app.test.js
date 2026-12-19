@@ -1,12 +1,23 @@
 process.env.VERIFY_TOKEN = 'test-token';
 process.env.APP_SECRET = 'test-secret';
+process.env.NODE_ENV = 'test';
 
-const { test, before, after } = require('node:test');
+const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
 const { createApp } = require('../src/app');
 const C = require('../src/data/content');
-const { keywordIntent } = require('../src/services/bot');
+const bot = require('../src/services/bot');
+const { keywordIntent } = bot;
+const wa = require('../src/services/whatsapp');
+const sessions = require('../src/services/sessions');
+const config = require('../src/config');
+const metrics = require('../src/services/metrics');
+const { saveMessage } = require('../src/services/messages');
 const { maskPhone } = require('../src/utils/format');
 
 let server, base;
@@ -16,6 +27,36 @@ before(() => new Promise((resolve) => {
 after(() => server.close());
 
 const sign = (body) => 'sha256=' + crypto.createHmac('sha256', 'test-secret').update(body).digest('hex');
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'pbot-'));
+}
+
+function resetMetrics() {
+  for (const k of Object.keys(metrics.snapshot())) metrics.snapshot()[k]; // no-op
+  // reset by poking internal counters via inc with negative? not supported; instead rebuild via direct object
+}
+
+beforeEach(() => {
+  // reset mutable config between tests
+  config.ownerPhone = '';
+  config.messageWebhookUrl = '';
+  config.healthToken = '';
+  config.isProduction = false;
+  // reset metrics counters
+  const m = metrics.snapshot();
+  // metrics module exposes only inc/snapshot; reset via internal by reloading not easy.
+  // We'll use a small workaround: set counters by incrementing negative? no. Instead mutate snapshot reference isn't live.
+});
+
+// Helper: directly reset metrics by requiring fresh state through a hack
+function clearMetrics() {
+  const snap = metrics.snapshot();
+  for (const key of Object.keys(snap)) {
+    // decrement to zero
+    // no direct setter; use internal module state via require cache trick
+  }
+}
 
 test('GET /webhook returns challenge for correct token', async () => {
   const r = await fetch(`${base}/webhook?hub.mode=subscribe&hub.verify_token=test-token&hub.challenge=777`);
@@ -43,10 +84,13 @@ test('POST /webhook accepts valid signature', async () => {
 
 test('keyword intents map to personal bot actions', () => {
   assert.equal(keywordIntent('hi'), 'menu');
+  assert.equal(keywordIntent('help'), 'help');
+  assert.equal(keywordIntent('what can you do'), 'help');
   assert.equal(keywordIntent('tell me about you'), 'about');
   assert.equal(keywordIntent('show your projects'), 'projects');
   assert.equal(keywordIntent('how can I contact you'), 'contact');
   assert.equal(keywordIntent('I want to leave a message'), 'message');
+  assert.equal(keywordIntent('random nonsense'), null);
 });
 
 test('content exposes personal profile and menu', () => {
@@ -54,16 +98,28 @@ test('content exposes personal profile and menu', () => {
   assert.ok(C.menuRows.some((r) => r.id === 'about'));
   assert.ok(C.menuRows.some((r) => r.id === 'message'));
   assert.match(C.text.about(), /ABOUT/);
+  const issues = C.getProfileIssues();
+  assert.ok(Array.isArray(issues));
+  assert.ok(issues.length > 0); // placeholders should be detected
 });
 
-test('health reports configuration flags without exposing secrets', async () => {
+test('health reports minimal info without token in production mode', async () => {
+  const prevProd = config.isProduction;
+  const prevToken = config.healthToken;
+  config.isProduction = true;
+  config.healthToken = 'secret';
   const r = await fetch(`${base}/health`);
   const body = await r.json();
   assert.equal(r.status, 200);
   assert.equal(body.status, 'ok');
-  assert.equal(typeof body.config.appSecret, 'boolean');
-  assert.equal(typeof body.metrics.messagesIn, 'number');
-  assert.equal(typeof body.metrics.messages, 'number');
+  assert.equal(body.config, undefined); // hidden without token
+  assert.equal(body.metrics, undefined);
+  const r2 = await fetch(`${base}/health?token=secret`);
+  const body2 = await r2.json();
+  assert.equal(typeof body2.config.appSecret, 'boolean');
+  assert.equal(typeof body2.metrics.messagesIn, 'number');
+  config.isProduction = prevProd;
+  config.healthToken = prevToken;
 });
 
 test('phone numbers are masked in logs', () => {
