@@ -91,6 +91,8 @@ test('keyword intents map to personal bot actions', () => {
   assert.equal(keywordIntent('how can I contact you'), 'contact');
   assert.equal(keywordIntent('I want to leave a message'), 'message');
   assert.equal(keywordIntent('random nonsense'), null);
+  assert.equal(keywordIntent('thanks'), 'smalltalk');
+  assert.equal(keywordIntent('ok'), 'smalltalk');
 });
 
 test('content exposes personal profile and menu', () => {

@@ -53,11 +53,11 @@ Please choose an option below 👇`,
     '*about* - know about the owner',
     '*projects* - see projects/work',
     '*contact* - get contact & social links',
-    '*message* - leave a message',
+    '*message* - leave a message for the owner',
     '*menu* - show options',
-  ])}`,
+  ])}\n\nYou can also just type your question and I'll do my best to help.`,
 
-  fallback: `Sorry, I didn't catch that 🙏\nType *menu* to see options, or *message* to leave a note.`,
+  fallback: `I didn't quite catch that 🙏\n\nI can help with:\n• *about* - know about the owner\n• *projects* - see work/projects\n• *contact* - contact & socials\n• *message* - leave a note for the owner\n\nType *menu* for options, or just ask your question in your own words.`,
 
   footer: `✨ *${PROFILE.botName}*`,
 };

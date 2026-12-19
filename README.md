@@ -16,6 +16,7 @@ src/
   config.js           env vars
   routes/webhook.js   GET verify-token handshake + POST message handler
   services/bot.js     intent routing + "leave a message" flow + owner commands
+  services/ai.js      optional AI fallback (answers any free-form message)
   services/whatsapp.js  send text / buttons / lists via Graph API (retry + chunking)
   services/messages.js  saves message submissions
   services/sessions.js  small persisted session store (30 min TTL)
@@ -51,7 +52,7 @@ Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 **Render (free):** push this folder to GitHub → New → Web Service (or Blueprint, it reads `render.yaml`) → set the env vars → deploy.
 
 Required env vars: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`.
-Optional: `GRAPH_VERSION`, `OWNER_PHONE`, `DATA_DIR`, `MESSAGE_WEBHOOK_URL`, `DEFAULT_COUNTRY_CODE`, `HEALTH_TOKEN`.
+Optional: `GRAPH_VERSION`, `OWNER_PHONE`, `DATA_DIR`, `MESSAGE_WEBHOOK_URL`, `DEFAULT_COUNTRY_CODE`, `HEALTH_TOKEN`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `AI_TIMEOUT_MS`, `AI_ENABLED`.
 
 In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start if any required var is missing. Set `STRICT_CONFIG=false` only as a temporary override.
 
@@ -71,6 +72,24 @@ Edit `src/data/content.js` and replace the placeholders with your real info:
 - `socials` and `projects`
 
 This is the only file you need to change to personalize the bot. The server logs a warning on startup if placeholders are still present.
+
+## Answer any message (optional AI fallback)
+
+The bot is **rule-first**: menu/buttons, about/projects/contact/help, the "leave a message" flow, owner commands, and cancel always work deterministically. For every other free-form message, the bot uses **Google Gemini only** so the user never gets a dead-end "I didn't catch that" reply.
+
+Only one thing is required: a Gemini API key in `.env` (or on Render). There is **no URL to configure** — the Gemini REST endpoint is built into `src/services/ai.js`, and no other AI provider/key is used.
+
+```bash
+GEMINI_API_KEY=<your-gemini-key>
+# Optional: leave blank to auto-select (gemini-3.5-flash-lite, then gemini-3.8-flash)
+# GEMINI_MODEL=
+# AI_TIMEOUT_MS=15000
+# AI_ENABLED=true
+```
+
+The AI system prompt is built from `src/data/content.js` (owner name, about, projects, contact, socials, availability, tone), so answers stay grounded in your real info and can't invent details. It uses a short in-memory chat memory (30 min) so follow-up questions make sense.
+
+If `GEMINI_API_KEY` is missing or the Gemini call fails, the bot still replies with a helpful text that offers "menu" and "message" — no silent dead ends.
 
 ## How messages are stored
 
@@ -94,7 +113,9 @@ From the configured `OWNER_PHONE`, send these WhatsApp messages:
 
 `GET /health` returns basic status. For detailed config flags + counters, set `HEALTH_TOKEN` and call with `Authorization: Bearer <token>` (or `?token=`). In non-production mode details are shown without a token.
 
-The bot includes: per-sender rate limiting, webhook signature verification, duplicate-message dedupe, structured logs (no message bodies/PII beyond masked phones), and counters (`messagesIn`, `messagesHandled`, `messages`, `messageFlowCompleted`, `messageFlowAbandoned`, `rateLimited`, `deliveryFailures`, `apiFailures`).
+The bot includes: per-sender rate limiting (no silent drops), webhook signature verification, duplicate-message dedupe, structured logs (no message bodies/PII beyond masked phones), and counters (`messagesIn`, `messagesHandled`, `messages`, `messageFlowCompleted`, `messageFlowAbandoned`, `rateLimited`, `deliveryFailures`, `apiFailures`, `aiReplies`, `aiFailures`).
+
+Reliability rules: if an interactive menu/button send fails, the bot automatically falls back to a plain-text reply instead of going silent. If an unexpected error occurs while handling a message, the bot still sends a generic recovery reply.
 
 ## Test the hello_world template
 

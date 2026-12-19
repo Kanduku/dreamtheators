@@ -13,6 +13,7 @@ const wa = require('../src/services/whatsapp');
 const sessions = require('../src/services/sessions');
 const config = require('../src/config');
 const metrics = require('../src/services/metrics');
+const ai = require('../src/services/ai');
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'pbot-'));
@@ -28,22 +29,28 @@ beforeEach(() => {
   config.ownerPhone = '919999999999';
   config.messageWebhookUrl = '';
   config.isProduction = false;
+  config.aiEnabled = true;
+  config.geminiApiKey = ''; // prevent live Gemini calls in tests
+  config.geminiModel = '';
   metrics.reset();
   calls = [];
   bot._test.clearRateLimits();
   bot._test.setRateLimitEnabled(false);
+  ai._test.clearHistory(USER);
 
   orig.text = wa.text;
   orig.list = wa.list;
   orig.buttons = wa.buttons;
   orig.markRead = wa.markRead;
   orig.callApi = wa.callApi;
+  orig.generateReply = ai.generateReply;
 
   wa.text = async (to, body) => { calls.push({ type: 'text', to, body }); return { ok: true }; };
   wa.list = async (to, opts) => { calls.push({ type: 'list', to, opts }); return { ok: true }; };
   wa.buttons = async (to, body, btns) => { calls.push({ type: 'buttons', to, body, btns }); return { ok: true }; };
   wa.markRead = async (id) => { calls.push({ type: 'markRead', id }); return { ok: true }; };
   wa.callApi = async () => ({ ok: true, data: {} });
+  ai.generateReply = async () => null; // default: no AI, use helpful fallback
 });
 
 afterEach(() => {
@@ -52,6 +59,7 @@ afterEach(() => {
   wa.buttons = orig.buttons;
   wa.markRead = orig.markRead;
   wa.callApi = orig.callApi;
+  ai.generateReply = orig.generateReply;
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -145,4 +153,60 @@ test('unsupported message type is handled gracefully', async () => {
   // owner notified
   const owner = calls.find((c) => c.type === 'text' && c.to === config.ownerPhone && /Non-text message/.test(c.body));
   assert.ok(owner);
+});
+
+test('unknown free-form message gets a helpful reply (no AI configured)', async () => {
+  await bot.handleMessage(msg(USER, 'quartz pricing schedule?', 'wamid.u1'));
+  const reply = calls.find((c) => c.type === 'text' && c.to === USER);
+  assert.ok(reply, 'expected a helpful text reply');
+  assert.match(reply.body, /menu|message|help/i);
+  assert.doesNotMatch(reply.body, /didn't catch that/i);
+});
+
+test('unknown free-form message uses AI reply when available', async () => {
+  ai.generateReply = async (text) => 'AI answer for: ' + text;
+  await bot.handleMessage(msg(USER, 'quantum banana telescope?', 'wamid.ai1'));
+  const reply = calls.find((c) => c.type === 'text' && c.to === USER);
+  assert.ok(reply);
+  assert.match(reply.body, /AI answer for/);
+});
+
+test('AI failure falls back to helpful reply', async () => {
+  ai.generateReply = async () => null;
+  await bot.handleMessage(msg(USER, 'random question here', 'wamid.ai2'));
+  const reply = calls.find((c) => c.type === 'text' && c.to === USER);
+  assert.ok(reply);
+  assert.match(reply.body, /menu|message/i);
+});
+
+test('smalltalk gets a friendly reply', async () => {
+  await bot.handleMessage(msg(USER, 'thanks!', 'wamid.t1'));
+  const reply = calls.find((c) => c.type === 'text' && c.to === USER);
+  assert.ok(reply);
+  assert.match(reply.body, /Happy to help|menu|message/i);
+});
+
+test('rapid messages are not silently dropped', async () => {
+  bot._test.setRateLimitEnabled(true);
+  bot._test.clearRateLimits();
+  await bot.handleMessage(msg(USER, 'hi', 'wamid.r1'));
+  await bot.handleMessage(msg(USER, 'hello', 'wamid.r2')); // within min interval
+  const replies = calls.filter((c) => (c.type === 'text' && c.to === USER) || (c.type === 'list' && c.to === USER));
+  assert.ok(replies.length >= 2);
+  const m = metrics.snapshot();
+  assert.equal(m.rateLimited, 1);
+});
+
+test('list send failure falls back to text menu', async () => {
+  wa.list = async () => { calls.push({ type: 'list', to: USER }); return { ok: false, status: 400 }; };
+  await bot.handleMessage(msg(USER, 'menu', 'wamid.lf1'));
+  const fallback = calls.find((c) => c.type === 'text' && c.to === USER && /Reply with one of these/i.test(c.body));
+  assert.ok(fallback);
+});
+
+test('button send failure falls back to text', async () => {
+  wa.buttons = async () => { calls.push({ type: 'buttons' }); return { ok: false, status: 400 }; };
+  await bot.handleMessage(msg(USER, 'about', 'wamid.bf1'));
+  const fallback = calls.find((c) => c.type === 'text' && c.to === USER && /ABOUT/.test(c.body));
+  assert.ok(fallback);
 });

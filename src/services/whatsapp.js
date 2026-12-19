@@ -101,7 +101,7 @@ const list = (to, { header, body, footer, button, title, rows }) => callApi({
     type: 'list',
     ...(header && { header: { type: 'text', text: header } }),
     body: { text: body },
-    ...(footer && { footer: { type: 'text', text: footer } }),
+    ...(footer && { footer: { text: footer } }),
     action: {
       button: button.slice(0, 20),
       sections: [{

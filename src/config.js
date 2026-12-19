@@ -25,6 +25,13 @@ const config = {
   healthToken: process.env.HEALTH_TOKEN || '',
   // Country code assumed for 10-digit local numbers (default: 91 for India).
   defaultCountryCode: DEFAULT_COUNTRY_CODE,
+
+  // Optional AI fallback - Google Gemini ONLY.
+  // No URL is configurable: the Gemini REST endpoint is built in.
+  geminiApiKey: process.env.GEMINI_API_KEY || process.env.AI_API_KEY || '',
+  geminiModel: process.env.GEMINI_MODEL || process.env.AI_MODEL || '', // blank = auto-pick
+  aiTimeoutMs: Number(process.env.AI_TIMEOUT_MS) || 15000,
+  aiEnabled: String(process.env.AI_ENABLED || 'true').toLowerCase() !== 'false',
 };
 
 config.missing = ['verifyToken', 'whatsappToken', 'phoneNumberId', 'appSecret'].filter((k) => !config[k]);

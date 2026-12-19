@@ -7,6 +7,8 @@ const counters = {
   deliveryFailures: 0,
   apiFailures: 0,
   messages: 0, // "leave a message" submissions saved
+  aiReplies: 0,
+  aiFailures: 0,
 };
 
 const inc = (key, amount = 1) => {
