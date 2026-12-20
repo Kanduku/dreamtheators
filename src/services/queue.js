@@ -6,6 +6,7 @@ const db = require('./db');
 const mongo = require('./mongo');
 const bot = require('./bot');
 const { logger } = require('../utils/logger');
+const { sanitizeIncomingMessage } = require('../utils/privacy');
 
 const MAX_ATTEMPTS = 8;
 const POLL_INTERVAL_MS = 500;
@@ -49,6 +50,7 @@ function eventId(msg) {
 }
 
 async function enqueueWhatsAppMessage(msg) {
+  const safeMessage = sanitizeIncomingMessage(msg);
   if (mongo.isEnabled()) {
     const id = eventId(msg);
     try {
@@ -63,8 +65,8 @@ async function enqueueWhatsAppMessage(msg) {
         await database.collection('webhook_events').insertOne({
           _id: id,
           kind: 'wa_message',
-          payload: msg,
-          sender: String(msg?.from || ''),
+          payload: safeMessage,
+          sender: String(safeMessage?.from || ''),
           sequence,
           status: 'pending',
           attempts: 0,
@@ -84,7 +86,7 @@ async function enqueueWhatsAppMessage(msg) {
 
   const id = eventId(msg);
   if (db.getMode() === 'sqlite') {
-    const ok = db.enqueueEvent(id, 'wa_message', msg);
+    const ok = db.enqueueEvent(id, 'wa_message', safeMessage);
     if (ok) scheduleDrain(50);
     return ok;
   }
@@ -92,7 +94,7 @@ async function enqueueWhatsAppMessage(msg) {
   const job = fileQueue.then(async () => {
     const rows = await readJsonl(queueFile());
     if (rows.some((row) => row.id === id)) return false;
-    rows.push({ id, kind: 'wa_message', payload: msg, attempts: 0, nextAt: Date.now(), createdAt: Date.now() });
+    rows.push({ id, kind: 'wa_message', payload: safeMessage, attempts: 0, nextAt: Date.now(), createdAt: Date.now() });
     await writeJsonl(queueFile(), rows);
     return true;
   });

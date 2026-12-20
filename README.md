@@ -8,6 +8,8 @@ Node.js + Express WhatsApp Cloud API chatbot for a personal WhatsApp number. Whe
 - collect a **"Leave a message"** note (name + contact + message) and notify you on WhatsApp
 - collect an appointment request and preferred time, then ask the owner to confirm it (the bot does not book or confirm appointments)
 - route About, Projects, Contact, and Help menu selections to their matching response; sample project placeholders are not shown to users
+- look up a user's saved notes, tasks, preferences, conversation history, order status, and booking status from MongoDB
+- save notes, tasks, preferences, booking requests, and human handoffs; sensitive/destructive actions require confirmation
 
 Profile details are loaded from `bot.config.json`; approved FAQ answers are in `src/data/faq.js`. Additional approved reference material can be added as Markdown or text files in `knowledge/`.
 
@@ -88,19 +90,19 @@ This is the profile configuration file; `.env` is reserved for the settings list
 
 ## Conversational replies (Gemini, professional)
 
-The bot replies in a **warm, clear, professional voice**. Greetings and simple profile/contact questions get direct replies; open-ended questions are answered conversationally by **Google Gemini**.
+The bot replies in a **warm, clear, professional voice**, matching the user's language and tone. Greetings and simple profile/contact questions get direct replies; open-ended questions are answered conversationally by **Google Gemini**.
 
 What it does:
 - Uses Google Gemini only. The default live model is `gemini-3.5-flash`; `GEMINI_MODEL` may override it. The Gemini endpoint stays fixed in code.
 - Uses Gemini embeddings (`gemini-embedding-001`) for semantic search across profile details, FAQs, and `knowledge/` documents. Content is chunked, indexed, ranked by cosine similarity, and only relevant chunks are added to the answer prompt. A lexical fallback is used if embedding search is unavailable.
 - Answers general questions from model knowledge; owner-specific answers must be supported by retrieved documents. The bot does not search the live internet.
 - Runs local NLP normalization/tokenization and heuristic NLU for intent, confidence, sentiment, urgency, and common entities. High-confidence action intents guide routing; intent and sentiment hints guide the reply tone. Entity values remain local and are not logged or sent as separate NLU metadata.
-- Uses Gemini as the NLG layer to write a concise, structured answer, then validates the output is English before sending.
+- Uses Gemini as the NLG layer to write a concise, structured answer in the user's latest language. Replies are validated and sensitive details are redacted before sending.
 - Embeddings are cached as `DATA_DIR/rag-index.json`; a source fingerprint causes the index to rebuild when profile, FAQ, or knowledge files change.
 - Structured model output (JSON with `reply` + internal flags) validated in code; actions (message save, confirmations, notifications) remain code-controlled.
-- English-only replies are enforced across text and interactive WhatsApp messages. If a message contains detected non-English text, the bot attempts to rewrite it in English; if that fails, it sends a fixed English fallback.
+- Fixed replies and interactive menu/button text are localized to the user's language when Gemini is available.
 - Keeps short conversation memory (14 messages, 1 hour) + a compact per-user summary stored durably.
-- Handles **voice notes** (Gemini transcription) and replies professionally.
+- Handles **voice notes** (Gemini transcription) and replies in the user's language. Owner alerts contain a clearly labeled English translation.
 - Human handoff on urgent requests; business-hours awareness; gentle follow-ups (24h window respected).
 - Smart quick-reply chips only when relevant; sentiment-aware tone.
 - Group-safe (mention-only by default).
@@ -111,6 +113,8 @@ Set `GEMINI_API_KEY` for AI replies and `MONGODB_URI` for persistence. `GEMINI_M
 Run `npm run check:mongodb` locally to verify Atlas connectivity and permissions. This command reports the database name but never prints the connection URI.
 
 MongoDB stores webhook events and dedupe keys, message submissions, active sessions, compact conversation memory, RAG embeddings, outbound message statuses, scheduled follow-ups, unanswered questions, and owner-approved knowledge. Production uses a MongoDB queue with retry/backoff, dead-letter state, and sender ordering. Existing local message records are not automatically uploaded.
+
+The assistant checks MongoDB before answering record-related questions. Users can request saved notes/tasks, preferences, recent conversation history, order status, and booking status; they can also save notes/tasks or preferences. The bot does not invent missing records or claim an action succeeded unless the database confirms it. Booking cancellation, task completion, record deletion, and personal-data deletion require confirmation.
 
 Personalize identity/approved facts in `bot.config.json`, extend `src/data/faq.js` for services/pricing/policies, or add focused `.md` / `.txt` documents under `knowledge/`. If an owner-specific answer is not in retrieved information, the bot should say so and offer to pass the question to the owner. Never add secrets or private customer information to the knowledge base.
 

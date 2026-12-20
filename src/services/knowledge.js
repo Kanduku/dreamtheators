@@ -2,6 +2,7 @@ const { randomUUID } = require('crypto');
 const mongo = require('./mongo');
 const { maskPhone } = require('../utils/format');
 const { logger } = require('../utils/logger');
+const { redactSensitiveText } = require('../utils/privacy');
 
 function normalizeQuestion(value) {
   return String(value || '').toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
@@ -60,7 +61,7 @@ async function approve(id, answer, approvedBy) {
       _id: normalized,
       normalized_question: normalized,
       question: String(pending.message_text).trim().slice(0, 1200),
-      answer: String(answer).trim().slice(0, 900),
+      answer: redactSensitiveText(answer).trim().slice(0, 900),
       active: true,
       created_at: now,
       updated_at: now,

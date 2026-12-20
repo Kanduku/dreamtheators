@@ -36,7 +36,7 @@ const config = {
   aiConcurrency: 2,
   waSendConcurrency: 5,
   queueConcurrency: 5,
-  replyLanguageMode: 'english_only',
+  replyLanguageMode: 'match_user',
 
   businessTz: 'Asia/Kolkata',
   businessStart: '09:00',

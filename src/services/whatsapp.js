@@ -138,9 +138,9 @@ function chunk(body, max = 3800) {
 }
 
 async function text(to, body) {
-  const englishBody = await ai.ensureEnglishText(body);
+  const safeBody = ai.sanitizeOutgoingText(body);
   const results = [];
-  for (const part of chunk(englishBody)) {
+  for (const part of chunk(safeBody)) {
     results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }, { retryNetwork: false, kind: 'text' }));
   }
   return { ok: results.every((result) => result.ok), results, waMessageIds: results.map((r) => r.waMessageId).filter(Boolean) };
@@ -201,49 +201,47 @@ async function downloadMedia(mediaId) {
 
 /** Up to 3 quick-reply buttons. Titles max 20 chars. */
 async function buttons(to, body, entries) {
-  const englishBody = await ai.ensureEnglishText(body);
-  const englishEntries = await Promise.all(entries.map(async (entry) => ({
+  const safeBody = ai.sanitizeOutgoingText(body);
+  const safeEntries = entries.map((entry) => ({
     ...entry,
-    title: (await ai.ensureEnglishText(entry.title, 'Option')).slice(0, 20),
-  })));
+    title: ai.sanitizeOutgoingText(entry.title).slice(0, 20),
+  }));
   return callApi({
     to,
     type: 'interactive',
     interactive: {
       type: 'button',
-      body: { text: englishBody },
-      action: { buttons: englishEntries.map((entry) => ({ type: 'reply', reply: { id: entry.id, title: entry.title } })) },
+      body: { text: safeBody },
+      action: { buttons: safeEntries.map((entry) => ({ type: 'reply', reply: { id: entry.id, title: entry.title } })) },
     },
   }, { retryNetwork: false, kind: 'buttons' });
 }
 
 /** List message, up to 10 rows. Row title max 24 chars. */
 async function list(to, { header, body, footer, button, title, rows }) {
-  const [englishHeader, englishBody, englishFooter, englishButton, englishTitle] = await Promise.all([
-    header ? ai.ensureEnglishText(header, 'Information') : null,
-    ai.ensureEnglishText(body),
-    footer ? ai.ensureEnglishText(footer, 'How can I help?') : null,
-    ai.ensureEnglishText(button, 'Options'),
-    ai.ensureEnglishText(title || 'Options', 'Options'),
-  ]);
-  const englishRows = await Promise.all(rows.map(async (row) => ({
+  const safeHeader = header ? ai.sanitizeOutgoingText(header) : null;
+  const safeBody = ai.sanitizeOutgoingText(body);
+  const safeFooter = footer ? ai.sanitizeOutgoingText(footer) : null;
+  const safeButton = ai.sanitizeOutgoingText(button);
+  const safeTitle = ai.sanitizeOutgoingText(title || 'Options');
+  const safeRows = rows.map((row) => ({
     id: row.id,
-    title: (await ai.ensureEnglishText(row.title, 'Option')).slice(0, 24),
-    ...(row.description && { description: (await ai.ensureEnglishText(row.description, 'Details available on request.')).slice(0, 72) }),
-  })));
+    title: ai.sanitizeOutgoingText(row.title).slice(0, 24),
+    ...(row.description && { description: ai.sanitizeOutgoingText(row.description).slice(0, 72) }),
+  }));
   return callApi({
     to,
     type: 'interactive',
     interactive: {
       type: 'list',
-      ...(englishHeader && { header: { type: 'text', text: englishHeader } }),
-      body: { text: englishBody },
-      ...(englishFooter && { footer: { text: englishFooter } }),
+      ...(safeHeader && { header: { type: 'text', text: safeHeader } }),
+      body: { text: safeBody },
+      ...(safeFooter && { footer: { text: safeFooter } }),
       action: {
-        button: englishButton.slice(0, 20),
+        button: safeButton.slice(0, 20),
         sections: [{
-          title: englishTitle.slice(0, 24),
-          rows: englishRows,
+          title: safeTitle.slice(0, 24),
+          rows: safeRows,
         }],
       },
     },

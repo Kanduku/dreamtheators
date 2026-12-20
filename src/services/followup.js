@@ -3,6 +3,7 @@ const db = require('./db');
 const mongo = require('./mongo');
 const wa = require('./whatsapp');
 const metrics = require('./metrics');
+const records = require('./records');
 const { logger } = require('../utils/logger');
 
 const timers = new Map();
@@ -20,6 +21,11 @@ function fallbackDelete(phone) {
 async function deliver(phone, text) {
   const result = await wa.sendFollowUp(phone, text || undefined);
   if (!result.ok) throw Object.assign(new Error('WhatsApp follow-up delivery failed'), { code: result.status || result.error || 'send_failed' });
+  try {
+    await records.recordConversation(phone, 'assistant', text || 'Just checking in. Let me know if you still need help.');
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'conversation.persist_failed');
+  }
   metrics.inc('followupsSent');
   logger.info({ to: 'redacted' }, 'followup.sent');
 }

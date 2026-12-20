@@ -2,7 +2,7 @@ process.env.VERIFY_TOKEN = 'test-token';
 process.env.APP_SECRET = 'test-secret';
 process.env.NODE_ENV = 'test';
 
-const { test, beforeEach, afterEach } = require('node:test');
+const { test, describe, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,6 +15,7 @@ const config = require('../src/config');
 const metrics = require('../src/services/metrics');
 const ai = require('../src/services/ai');
 const followup = require('../src/services/followup');
+const records = require('../src/services/records');
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'pbot-'));
@@ -38,6 +39,7 @@ beforeEach(() => {
   metrics.reset();
   calls = [];
   bot._test.clearRateLimits();
+  bot._test.clearLocalState();
   bot._test.setRateLimitEnabled(false);
   ai._test.clearHistory(USER);
 
@@ -76,6 +78,7 @@ function interactive(from, replyId, title, id = 'wamid.i') {
 
 const USER = '911234567890';
 
+describe('WhatsApp bot flows', { concurrency: false }, () => {
 test('menu intent sends a list and marks read', async () => {
   await bot.handleMessage(msg(USER, 'menu', 'wamid.hi'));
   assert.ok(calls.find((c) => c.type === 'markRead' && c.id === 'wamid.hi'));
@@ -159,14 +162,11 @@ test('cancel abandons flow with a human reply', async () => {
   assert.equal(m.messageFlowAbandoned, 1);
 });
 
-test('unsupported message type is handled gracefully', async () => {
+test('image messages without AI are handled gracefully', async () => {
   await bot.handleMessage({ from: USER, id: 'wamid.img1', type: 'image', image: { id: 'x' } });
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
-  assert.match(reply.body, /text or voice notes/i);
-  // owner notified
-  const owner = calls.find((c) => c.type === 'text' && c.to === config.ownerPhone && /Non-text message/.test(c.body));
-  assert.ok(owner);
+  assert.match(reply.body, /can’t read images right now/i);
 });
 
 test('Hindi voice-note owner alert contains only the English translation', async () => {
@@ -189,6 +189,158 @@ test('Hindi voice-note owner alert contains only the English translation', async
     ai.transcribeAudio = originalTranscribe;
     ai.translateToEnglish = originalTranslate;
     config.geminiApiKey = originalApiKey;
+  }
+});
+
+test('untranslated Hindi voice-note alerts identify the original-language transcript', async () => {
+  const originalDownload = wa.downloadMedia;
+  const originalTranscribe = ai.transcribeAudio;
+  const originalTranslate = ai.translateToEnglish;
+  const originalApiKey = config.geminiApiKey;
+  wa.downloadMedia = async () => ({ ok: true, buffer: Buffer.from('audio'), mimeType: 'audio/ogg' });
+  ai.transcribeAudio = async () => 'मुझे अपने प्रोजेक्ट के बारे में बताइए';
+  ai.translateToEnglish = async (text) => text;
+  config.geminiApiKey = 'test-key';
+  try {
+    await bot.handleMessage({ from: USER, id: 'wamid.audio2', type: 'audio', audio: { id: 'media2', mime_type: 'audio/ogg' } });
+    const alert = calls.find((call) => call.type === 'text' && call.to === config.ownerPhone && /Original-language transcript \(not translated\):/.test(call.body));
+    assert.ok(alert);
+    assert.match(alert.body, /मुझे अपने प्रोजेक्ट/);
+  } finally {
+    wa.downloadMedia = originalDownload;
+    ai.transcribeAudio = originalTranscribe;
+    ai.translateToEnglish = originalTranslate;
+    config.geminiApiKey = originalApiKey;
+  }
+});
+
+test('image messages are analyzed and returned with uncertainty preserved', async () => {
+  const originalDownload = wa.downloadMedia;
+  const originalAnalyze = ai.generateImageReply;
+  const originalApiKey = config.geminiApiKey;
+  let analyzed;
+  wa.downloadMedia = async (id) => {
+    assert.equal(id, 'media-image-1');
+    return { ok: true, buffer: Buffer.from('image'), mimeType: 'image/jpeg' };
+  };
+  ai.generateImageReply = async (_buffer, _mimeType, caption) => {
+    analyzed = caption;
+    return 'रसीद में ₹500 दिख रहा है। भुगतान की स्थिति डेटाबेस से सत्यापित नहीं है।';
+  };
+  config.geminiApiKey = 'test-key';
+  try {
+    await bot.handleMessage({
+      from: USER,
+      id: 'wamid.image1',
+      type: 'image',
+      image: { id: 'media-image-1', mime_type: 'image/jpeg', caption: 'इस रसीद का सार बताएं' },
+    });
+    assert.equal(analyzed, 'इस रसीद का सार बताएं');
+    const reply = calls.find((call) => call.type === 'text' && call.to === USER);
+    assert.match(reply.body, /रसीद/);
+    assert.match(reply.body, /सत्यापित नहीं/);
+  } finally {
+    wa.downloadMedia = originalDownload;
+    ai.generateImageReply = originalAnalyze;
+    config.geminiApiKey = originalApiKey;
+  }
+});
+
+test('human handoff pauses subsequent automated replies', async () => {
+  await bot.handleMessage(msg(USER, 'I need a human', 'wamid.handoff1'));
+  const firstReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(firstReply.body, /connect you with a person/i);
+  const repliesBefore = calls.filter((call) => call.type === 'text' && call.to === USER).length;
+
+  await bot.handleMessage(msg(USER, 'Hello again', 'wamid.handoff2'));
+  const repliesAfter = calls.filter((call) => call.type === 'text' && call.to === USER).length;
+  assert.equal(repliesAfter, repliesBefore);
+});
+
+test('booking cancellation waits for explicit customer confirmation', async () => {
+  const originalFindBooking = records.findBooking;
+  const originalCancelBooking = records.cancelBooking;
+  let cancellations = 0;
+  records.findBooking = async () => ({ _id: 'BKG-123', status: 'confirmed' });
+  records.cancelBooking = async () => { cancellations += 1; return true; };
+  try {
+    await bot.handleMessage(msg(USER, 'Cancel booking BKG-123', 'wamid.cancel-booking1'));
+    assert.equal(cancellations, 0);
+    assert.ok(calls.some((call) => call.type === 'buttons' && /Cancel booking BKG-123/.test(call.body)));
+
+    await bot.handleMessage(msg(USER, 'no', 'wamid.cancel-booking2'));
+    assert.equal(cancellations, 0);
+
+    await bot.handleMessage(msg(USER, 'Cancel booking BKG-123', 'wamid.cancel-booking3'));
+    await bot.handleMessage(interactive(USER, 'confirm', 'Confirm cancel', 'wamid.cancel-booking4'));
+    assert.equal(cancellations, 1);
+  } finally {
+    records.findBooking = originalFindBooking;
+    records.cancelBooking = originalCancelBooking;
+  }
+});
+
+test('Hindi and Hinglish record questions use Mongo-backed lookups', async () => {
+  const originals = {
+    findOrder: records.findOrder,
+    recentConversation: records.recentConversation,
+    getPreferences: records.getPreferences,
+    listItems: records.listItems,
+  };
+  const orderIds = [];
+  const itemKinds = [];
+  let historyLookups = 0;
+  records.findOrder = async (_phone, id) => {
+    orderIds.push(id);
+    return { order_id: id, status: 'shipped' };
+  };
+  records.recentConversation = async () => {
+    historyLookups += 1;
+    return [{ role: 'assistant', text: 'I can help with that.' }];
+  };
+  records.getPreferences = async () => ['Prefers short replies'];
+  records.listItems = async (_phone, kind) => {
+    itemKinds.push(kind);
+    return [{ _id: 'NOTE-123', text: 'Call the owner' }];
+  };
+  try {
+    await bot.handleMessage(msg(USER, 'Mera order ORD-123 kahan hai?', 'wamid.hi-order'));
+    assert.deepEqual(orderIds, ['ORD-123']);
+    assert.match(calls.filter((call) => call.to === USER && call.type === 'text').pop().body, /shipped/i);
+
+    await bot.handleMessage(msg(USER, 'मैंने क्या पूछा था?', 'wamid.hi-history'));
+    assert.equal(historyLookups, 1);
+    assert.match(calls.filter((call) => call.to === USER && call.type === 'text').pop().body, /I can help with that/);
+
+    await bot.handleMessage(msg(USER, 'मेरी पसंद क्या है?', 'wamid.hi-preferences'));
+    assert.match(calls.filter((call) => call.to === USER && call.type === 'text').pop().body, /Prefers short replies/);
+
+    await bot.handleMessage(msg(USER, 'मेरे नोट्स दिखाओ', 'wamid.hi-notes'));
+    assert.deepEqual(itemKinds, ['note']);
+    assert.match(calls.filter((call) => call.to === USER && call.type === 'text').pop().body, /Call the owner/);
+  } finally {
+    records.findOrder = originals.findOrder;
+    records.recentConversation = originals.recentConversation;
+    records.getPreferences = originals.getPreferences;
+    records.listItems = originals.listItems;
+  }
+});
+
+test('delete-my-data requests require confirmation before deleting', async () => {
+  const originalDeleteUserData = records.deleteUserData;
+  let deletions = 0;
+  records.deleteUserData = async () => { deletions += 1; return 3; };
+  try {
+    await bot.handleMessage(msg(USER, 'delete my data', 'wamid.delete-data1'));
+    assert.equal(deletions, 0);
+    assert.ok(calls.some((call) => call.type === 'buttons' && /Delete your saved chats/.test(call.body)));
+
+    await bot.handleMessage(interactive(USER, 'confirm', 'Confirm delete', 'wamid.delete-data2'));
+    assert.equal(deletions, 1);
+    const confirmation = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(confirmation.body, /have been deleted/i);
+  } finally {
+    records.deleteUserData = originalDeleteUserData;
   }
 });
 
@@ -246,16 +398,21 @@ test('appointment requests are collected and sent to the owner for confirmation'
   assert.match(datePrompt.body, /What date and time would you prefer/i);
 
   await bot.handleMessage(msg(USER, 'Tomorrow at 3 PM', 'wamid.appt4'));
+  const servicePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(servicePrompt.body, /What service or meeting topic/i);
+
+  await bot.handleMessage(msg(USER, 'Discuss a website project', 'wamid.appt4b'));
   const confirmation = calls.filter((call) => call.type === 'buttons' && call.to === USER).pop();
   assert.match(confirmation.body, /Appointment request/);
   assert.match(confirmation.body, /Tomorrow at 3 PM/);
+  assert.match(confirmation.body, /Discuss a website project/);
   assert.match(confirmation.body, /owner must confirm availability/i);
 
   await bot.handleMessage(interactive(USER, 'confirm', 'Send message', 'wamid.appt5'));
   const ownerAlert = calls.find((call) => call.type === 'text' && call.to === config.ownerPhone && /Appointment request/.test(call.body));
   assert.ok(ownerAlert);
   assert.match(ownerAlert.body, /Preferred date and time: Tomorrow at 3 PM/);
-  assert.match(ownerAlert.body, /owner must confirm availability/i);
+  assert.match(ownerAlert.body, /owner confirmation required/i);
 });
 
 test('phone request does not expose unconfigured profile placeholders', async () => {
@@ -309,7 +466,7 @@ test('rapid messages are not silently dropped', async () => {
 test('list send failure falls back to text menu', async () => {
   wa.list = async () => { calls.push({ type: 'list', to: USER }); return { ok: false, status: 400 }; };
   await bot.handleMessage(msg(USER, 'menu', 'wamid.lf1'));
-  const fallback = calls.find((c) => c.type === 'text' && c.to === USER && /Reply with one of these/i.test(c.body));
+  const fallback = calls.find((c) => c.type === 'text' && c.to === USER && /Reply with:/i.test(c.body));
   assert.ok(fallback);
 });
 
@@ -321,4 +478,5 @@ test('button send failure falls back to text', async () => {
   await bot.handleMessage(msg(USER, 'Hello there!', 'wamid.bf4')); // confirm prompt falls back
   const fallback = calls.find((c) => c.type === 'text' && c.to === USER && /Reply with .?yes/i.test(c.body));
   assert.ok(fallback);
+});
 });

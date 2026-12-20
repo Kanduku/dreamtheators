@@ -110,11 +110,13 @@ test('Mongo webhook event is durably inserted with a sequence before enqueue suc
   mongo.transaction = async (callback) => callback(database, {});
 
   try {
-    const message = { id: 'wamid-durable-test', from: 'sender-c', type: 'text', text: { body: 'Hello' } };
+    const message = { id: 'wamid-durable-test', from: 'sender-c', type: 'text', text: { body: 'OTP code is 123456' } };
     assert.equal(await queue.enqueueWhatsAppMessage(message), true);
     assert.equal(stored.length, 1);
     assert.equal(stored[0].status, 'pending');
     assert.equal(stored[0].sequence, 1);
+    assert.match(stored[0].payload.text.body, /\[redacted\]/);
+    assert.equal(message.text.body, 'OTP code is 123456');
     assert.equal(await queue.enqueueWhatsAppMessage(message), true);
     assert.equal(stored.length, 1);
   } finally {

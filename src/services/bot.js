@@ -10,13 +10,17 @@ const nlu = require('./nlu');
 const followup = require('./followup');
 const memory = require('./memory');
 const knowledge = require('./knowledge');
+const records = require('./records');
 const mongo = require('./mongo');
 const { maskPhone } = require('../utils/format');
 const { logger } = require('../utils/logger');
+const { redactSensitiveText } = require('../utils/privacy');
 
 const { createLimiter, limitByKey } = require('../utils/limit');
 const aiLimit = createLimiter(config.aiConcurrency);
 const waLimit = createLimiter(config.waSendConcurrency);
+const currentUserText = new Map();
+const localHandoffs = new Set();
 
 async function generateReplyLimited(text, from, opts) { return aiLimit(() => ai.generateReply(text, from, opts)); }
 async function safeSendLimited(to, body) { return waLimit(() => safeSend(to, body)); }
@@ -24,6 +28,7 @@ async function safeSendLimited(to, body) { return waLimit(() => safeSend(to, bod
 const MAX_NAME_LEN = 80;
 const MAX_MESSAGE_LEN = 1000;
 const MAX_CONTACT_LEN = 120;
+const CURRENT_TEXT_TTL_MS = 10 * 60 * 1000;
 
 // In-process rate limit; durable sender ordering is enforced by the Mongo queue worker.
 const RATE_WINDOW_MS = 60 * 1000;
@@ -71,7 +76,7 @@ function parseInput(msg) {
     const a = msg.audio || msg.voice || {};
     return { id: null, text: '', type: 'audio', mediaId: a.id, mimeType: a.mime_type || 'audio/ogg' };
   }
-  if (msg.type === 'image') return { id: null, text: (msg.image?.caption || '').trim(), type: 'image' };
+  if (msg.type === 'image') return { id: null, text: (msg.image?.caption || '').trim(), type: 'image', mediaId: msg.image?.id, mimeType: msg.image?.mime_type || 'image/jpeg' };
   if (msg.type === 'video') return { id: null, text: (msg.video?.caption || '').trim(), type: 'video' };
   if (msg.type === 'document') return { id: null, text: (msg.document?.caption || '').trim(), type: 'document' };
   return { id: null, text: '', unsupported: true, mediaType: msg.type || 'unknown' };
@@ -94,11 +99,11 @@ function keywordIntent(t, analysis = nlu.analyze(t)) {
 }
 
 function menuText() {
-  return `${C.text.welcome}\n\n${C.LINE}\nReply with one of these:\n• *about* - about the owner\n• *projects* - work/projects\n• *contact* - contact & socials\n• *message* - leave a message\n• *help* - what I can do\n\nOr just type your question.`;
+  return 'What would you like help with?\nReply with: *about*, *projects*, *contact*, *message*, or *help*.\nOr type your question.';
 }
 
 async function sendMenu(to) {
-  const result = await wa.list(to, {
+  const result = await safeList(to, {
     header: `✨ ${C.PROFILE.botName} ✨`,
     body: C.text.welcome,
     footer: C.PROFILE.tagline,
@@ -108,7 +113,7 @@ async function sendMenu(to) {
   });
   if (!result.ok) {
     console.warn('[bot] list menu failed, falling back to text menu');
-    await reliableText(to, menuText());
+    await safeSend(to, menuText());
   }
   return result;
 }
@@ -125,8 +130,74 @@ async function safeMarkRead(messageId) {
   }
 }
 
-async function safeSend(to, body) {
-  return reliableText(to, body);
+function getCurrentUserText(phone) {
+  const key = String(phone);
+  const entry = currentUserText.get(key);
+  if (!entry || Date.now() - entry.createdAt > CURRENT_TEXT_TTL_MS) {
+    currentUserText.delete(key);
+    return '';
+  }
+  return entry.text;
+}
+
+async function safeSend(to, body, options = {}) {
+  const source = getCurrentUserText(to);
+  const localized = options.localize === false ? ai.sanitizeReply(body) : await ai.localizeText(body, source);
+  const result = await reliableText(to, localized);
+  if (options.logConversation !== false) await logConversationSafely(to, 'assistant', localized);
+  return result;
+}
+
+async function safeButtons(to, body, buttons, options = {}) {
+  const source = getCurrentUserText(to);
+  const strings = await ai.localizeTexts([options.localize === false ? '' : body, ...buttons.map((button) => button.title)], source);
+  const localizedBody = options.localize === false ? ai.sanitizeReply(body) : strings[0];
+  const localizedButtons = buttons.map((button, index) => ({ ...button, title: strings[index + 1] }));
+  const result = await wa.buttons(to, localizedBody, localizedButtons);
+  if (result.ok && options.logConversation !== false) await logConversationSafely(to, 'assistant', localizedBody);
+  return result;
+}
+
+async function safeList(to, options) {
+  const source = getCurrentUserText(to);
+  const strings = await ai.localizeTexts([
+    options.header || '',
+    options.body || '',
+    options.footer || '',
+    options.button || '',
+    options.title || '',
+    ...options.rows.flatMap((row) => [row.title || '', row.description || '']),
+  ], source);
+  const rows = options.rows.map((row, index) => ({
+    ...row,
+    title: strings[5 + index * 2],
+    ...(row.description ? { description: strings[6 + index * 2] } : {}),
+  }));
+  const [header, body, footer, button, title] = strings;
+  const result = await wa.list(to, {
+    header: options.header ? header : null,
+    body,
+    footer: options.footer ? footer : null,
+    button,
+    title,
+    rows,
+  });
+  if (result.ok) await logConversationSafely(to, 'assistant', body);
+  return result;
+}
+
+async function logConversationSafely(phone, role, text) {
+  try {
+    await records.recordConversation(phone, role, text);
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'conversation.persist_failed');
+  }
+}
+
+async function setCurrentUserText(phone, text) {
+  currentUserText.set(String(phone), { text: redactSensitiveText(text).slice(0, 1200), createdAt: Date.now() });
+  if (currentUserText.size > 3000) currentUserText.delete(currentUserText.keys().next().value);
+  await logConversationSafely(phone, 'user', text);
 }
 
 async function reliableText(to, body) {
@@ -166,6 +237,21 @@ function parseTime(t) {
   const m = String(t || '').trim().match(/^(\d{1,2}):(\d{2})$/);
   if (!m) return null;
   return { h: Number(m[1]), m: Number(m[2]) };
+}
+
+function containsDateTime(text) {
+  if (/\b(hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo)\b/i.test(String(text || ''))) return true;
+  return /\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/i.test(String(text || ''));
+}
+
+function serviceFromRequest(text) {
+  return String(text || '')
+    .replace(/\b(?:i|want|would|like|to|reservar|agendar|cita|reuni[oó]n)\b/gi, ' ')
+    .replace(/\b(?:please|can you|could you|book|schedule|arrange|request|make|an?|appointment|meeting|call|for|me|the|owner)\b/gi, ' ')
+    .replace(/\b(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function isWithinBusinessHours(date = new Date()) {
@@ -211,7 +297,15 @@ function isMentioned(msg) {
 
 async function handleUrgentHandoff(to, text) {
   metrics.inc('handoffs');
-  await safeSend(to, "I hear you. I’ll get this in front of the owner now. Can you share your name and best way to reach you?\n\nOr just type *message* to leave the details.");
+  localHandoffs.add(String(to));
+  if (mongo.isEnabled()) {
+    try {
+      await records.setHandoff(to, 'urgent, sensitive, complex, or human assistance requested');
+    } catch (err) {
+      logger.error({ err: err.name, code: err.code }, 'handoff.persist_failed');
+    }
+  }
+  await safeSend(to, 'I’ll connect you with a person to help. Automated replies are paused for this conversation.');
   if (config.ownerPhone && !isOwner(to)) {
     await reliableText(config.ownerPhone,
       `🔴 *Urgent / human request*\nFrom: +${to}\nMessage: ${String(text || '').slice(0, 400)}\n\nReply to them directly on WhatsApp.`);
@@ -294,7 +388,210 @@ function faqDirectReply(text) {
   return null;
 }
 
+function recordDatabaseUnavailable(to) {
+  return safeSend(to, 'I can’t check or save that record right now. Please try again later.');
+}
+
+async function notifyBookingStatus(booking, status) {
+  const recent = await records.recentConversation(booking.phone, 6);
+  const source = getCurrentUserText(booking.phone) || recent.find((row) => row.role === 'user')?.text || '';
+  const text = status === 'confirmed'
+    ? `Your appointment request ${booking._id} is confirmed by the owner${booking.preferred_date_time ? ` for ${booking.preferred_date_time}` : ''}.`
+    : `The owner has cancelled appointment request ${booking._id}.`;
+  const localized = await ai.localizeText(text, source);
+  await reliableText(booking.phone, localized);
+  await logConversationSafely(booking.phone, 'assistant', localized);
+}
+
+async function handleRecordRequest(to, text) {
+  const source = redactSensitiveText(text).trim();
+  const saveItemMatch = source.match(/^(?:save|remember)(?:\s+this)?\s+(note|task)\s*[:\-]?\s*([\s\S]+)$/i);
+  const reminderMatch = source.match(/^remind me to\s+([\s\S]+)$/i);
+  if (saveItemMatch || reminderMatch) {
+    const kind = reminderMatch ? 'task' : saveItemMatch[1].toLowerCase();
+    const content = reminderMatch ? reminderMatch[1] : saveItemMatch[2];
+    try {
+      const saved = await records.saveItem(to, content, kind);
+      await safeSend(to, `Saved your ${kind}. Reference: ${saved._id}`);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.save_item_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  if (/^(?:(?:show|list|dikhaiye|dikhao|batao)\s+)?(?:(?:my|mere|meri|मेरे|मेरी)\s+)?(?:saved\s+)?(?:notes|tasks|कार्य|नोट्स)(?:\s+(?:show|list|dikhaiye|dikhao|बताना|दिखाओ))?$/i.test(source)) {
+    const kind = /\btasks\b|कार्य/i.test(source) ? 'task' : 'note';
+    try {
+      const items = await records.listItems(to, kind);
+      const body = items.length
+        ? items.slice(0, 3).map((item) => `${item._id}: ${item.text}`).join('\n')
+        : `You don’t have any open ${kind}s saved.`;
+      await safeSend(to, body);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.list_items_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  const doneMatch = source.match(/^(?:mark|complete|finish)\s+(?:task\s+)?([A-Z0-9][A-Z0-9-]{2,})\s+(?:done|complete|completed)$/i);
+  if (doneMatch) {
+    try {
+      const tasks = await records.listItems(to, 'task', 10);
+      if (!tasks.some((task) => task._id === doneMatch[1])) {
+        await safeSend(to, 'I couldn’t find an open task with that reference.');
+        return true;
+      }
+      await sessions.set(to, { step: 'task_done_confirm', data: { id: doneMatch[1] } });
+      await safeButtons(to, `Mark task ${doneMatch[1]} complete?`, [
+        { id: 'confirm', title: 'Confirm' },
+        { id: 'cancel', title: 'Keep open' },
+      ]);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.complete_task_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  const deleteItemMatch = source.match(/^(?:delete|remove)\s+(?:my\s+)?(?:note|task)\s+([A-Z0-9][A-Z0-9-]{2,})$/i);
+  if (!deleteItemMatch && /^(?:delete|remove)\s+(?:my\s+)?(?:note|task)$/i.test(source)) {
+    await safeSend(to, 'What is the note or task reference?');
+    return true;
+  }
+  if (deleteItemMatch) {
+    try {
+      const item = await records.findItem(to, deleteItemMatch[1]);
+      if (!item) {
+        await safeSend(to, 'I couldn’t find a saved note or task with that reference.');
+        return true;
+      }
+      await sessions.set(to, { step: 'delete_item_confirm', data: { id: item._id, kind: item.kind } });
+      await safeButtons(to, `Delete this ${item.kind}: “${item.text}”? This can’t be undone.`, [
+        { id: 'confirm', title: 'Delete' },
+        { id: 'cancel', title: 'Keep it' },
+      ]);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.delete_item_prepare_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  if (/^(?:remember|save)(?: that)?\s+(?:my preference is\s+|i prefer\s+)([\s\S]+)$/i.test(source)) {
+    const preferenceMatch = source.match(/^(?:remember|save)(?: that)?\s+(?:my preference is\s+|i prefer\s+)([\s\S]+)$/i);
+    try {
+      await records.savePreference(to, preferenceMatch[1]);
+      await safeSend(to, 'Got it—I’ve saved that preference.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.save_preference_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  if (/\b(my preferences|what do i prefer|what are my preferences)\b|meri pasand|mujhe kya pasand hai|मेरी पसंद|मुझे क्या पसंद है/i.test(source)) {
+    try {
+      const preferences = await records.getPreferences(to);
+      await safeSend(to, preferences.length ? preferences.slice(0, 3).join('\n') : 'I don’t have any saved preferences for you.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.read_preferences_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  if (/\b(previous chat|past chat|our last chat|what did i ask|what have we discussed|conversation history)\b|pichli chat|pichli baat|humne kya baat|maine kya pucha|पिछली बातचीत|पिछली बात|मैंने क्या पूछा|हमने क्या चर्चा की/i.test(source)) {
+    try {
+      const rows = await records.recentConversation(to, 6);
+      const currentMessage = redactSensitiveText(source).trim().slice(0, 900);
+      const previousRows = rows[0]?.role === 'user' && rows[0].text === currentMessage ? rows.slice(1) : rows;
+      const body = previousRows.length
+        ? previousRows.slice(0, 3).reverse().map((row) => `${row.role === 'user' ? 'You' : 'Me'}: ${row.text}`).join('\n')
+        : 'I don’t have any past chat records for you.';
+      await safeSend(to, body);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.read_conversation_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  const orderMentioned = /\b(order|orders|track|tracking|pedido|orden)\b|ऑर्डर/i.test(source);
+  if (orderMentioned && (/\b(status|track|tracking|where|update|check|find|look|kahan|kahaan|kaha)\b|स्थिति|कहाँ/i.test(source) || /\b(?:order|pedido|orden)\s+[A-Z0-9][A-Z0-9-]{2,}/i.test(source))) {
+    const idMatch = source.match(/\b(?:orders?|pedido|orden)\s*(?:status|id|number)?\s*(?:for\s+)?[:#-]?\s*([A-Z0-9][A-Z0-9-]{2,})/i);
+    const orderId = idMatch && !/^(please|check|status|for|my|order|orders)$/i.test(idMatch[1]) ? idMatch[1] : '';
+    if (!orderId) {
+      await safeSend(to, 'What’s your order ID?');
+      return true;
+    }
+    try {
+      const order = await records.findOrder(to, orderId);
+      await safeSend(to, order
+        ? `Order ${order.order_id || order._id}: ${order.status || 'Status not provided in the record.'}`
+        : 'I couldn’t find an order matching that ID for your number.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.order_lookup_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  const cancelBookingMatch = source.match(/\b(?:cancel|cancelar)\s+(?:my\s+)?(?:booking|reserva)(?:\s+(?:id|number|reference))?\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{2,})/i);
+  const cancelBookingId = cancelBookingMatch && !/^(please|my|booking|reserva)$/i.test(cancelBookingMatch[1]) ? cancelBookingMatch[1] : '';
+  if (!cancelBookingId && /\b(?:cancel|cancelar)\s+(?:my\s+)?(?:booking|reserva)\b/i.test(source)) {
+    await safeSend(to, 'What is your booking reference?');
+    return true;
+  }
+  if (cancelBookingId) {
+    try {
+      const booking = await records.findBooking(to, cancelBookingId);
+      if (!booking) {
+        await safeSend(to, 'I couldn’t find a booking matching that ID for your number.');
+        return true;
+      }
+      if (booking.status === 'cancelled') {
+        await safeSend(to, 'That booking is already marked cancelled.');
+        return true;
+      }
+      await sessions.set(to, { step: 'booking_cancel_confirm', data: { id: booking._id } });
+      await safeButtons(to, `Cancel booking ${booking._id}? Please confirm; this will update its saved status.`, [
+        { id: 'confirm', title: 'Confirm cancel' },
+        { id: 'cancel', title: 'Keep booking' },
+      ]);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.booking_cancel_prepare_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  if (/\b(booking|appointment|reserva|cita)\b/i.test(source) && /\b(status|confirmed|confirmation|reference|lookup|check|where|show|kya|pata)\b|स्थिति|पुष्टि/i.test(source)) {
+    const idMatch = source.match(/\b(?:booking|appointment|reserva|cita)\s*(?:status|id|reference|number)?\s*(?:for\s+)?[:#-]?\s*([A-Z0-9][A-Z0-9-]{2,})/i);
+    const bookingId = idMatch && !/^(please|check|status|for|my|booking|appointment)$/i.test(idMatch[1]) ? idMatch[1] : '';
+    if (!bookingId) {
+      await safeSend(to, 'What’s your booking reference?');
+      return true;
+    }
+    try {
+      const booking = await records.findBooking(to, bookingId);
+      await safeSend(to, booking
+        ? `Booking ${booking._id}: ${booking.status || 'Status not provided in the record.'}`
+        : 'I couldn’t find a booking matching that reference for your number.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.booking_lookup_failed');
+      await recordDatabaseUnavailable(to);
+    }
+    return true;
+  }
+
+  return false;
+}
+
 async function handleFreeform(to, text, options = {}) {
+  if (await handleRecordRequest(to, text)) return 'record_request';
+
   const approved = await knowledge.findApproved(text);
   if (approved?.answer) {
     await safeSend(to, approved.answer);
@@ -315,21 +612,24 @@ async function handleFreeform(to, text, options = {}) {
     const reply = await generateReplyLimited(text, to, options);
     if (reply) {
       const metadata = ai.getLastReplyMetadata(to);
-      if (metadata?.needsClarification || metadata?.suggestHumanHandoff) {
+      if (metadata?.suggestHumanHandoff) {
+        return handleUrgentHandoff(to, text);
+      }
+      if (metadata?.needsClarification) {
         await knowledge.recordUnanswered({
           phone: to,
           text,
-          category: metadata.suggestHumanHandoff ? 'AI suggested human handoff' : 'AI requested clarification',
+          category: 'AI requested clarification',
           reason: metadata.reason || 'Flagged by Gemini for owner review',
           suggestedReply: reply,
         });
       }
       const quick = quickRepliesFor(text);
       if (quick.length) {
-        const r = await wa.buttons(to, reply, quick);
-        if (!r.ok) await safeSend(to, reply);
+        const r = await safeButtons(to, reply, quick, { localize: false });
+        if (!r.ok) await safeSend(to, reply, { localize: false });
       } else {
-        await safeSend(to, reply);
+        await safeSend(to, reply, { localize: false });
       }
       return 'human_reply';
     }
@@ -387,20 +687,22 @@ async function handleOwnerCommand(to, text) {
     if (!arg) return reliableText(to, 'Usage: /delete <MSG-ID>');
     const row = await messages.getById(arg);
     if (!row) return reliableText(to, `Could not find ${arg}.`);
-    const deleted = typeof messages.deleteById === 'function' ? await messages.deleteById(arg) : await messages.markHandled(arg);
-    return reliableText(to, deleted ? `Deleted ${arg}.` : `Could not delete ${arg}.`);
+    await sessions.set(to, { step: 'owner_delete_confirm', data: { id: arg } });
+    return safeButtons(to, `Delete message ${arg}? This cannot be undone.`, [
+      { id: 'confirm', title: 'Delete' },
+      { id: 'cancel', title: 'Keep it' },
+    ]);
   }
   if (cmd === '/unanswered') {
     const rows = await knowledge.listUnanswered(5);
     if (!rows.length) return reliableText(to, 'There are no unanswered questions waiting for review.');
     const body = rows.map((row) => `ID: ${row._id}\nFrom: ${row.masked_phone}\nQuestion: ${String(row.message_text || '').slice(0, 300)}\nReason: ${row.reason}`).join('\n\n');
-    return reliableText(to, `📥 *Questions awaiting approval*\n${body}\n\nApprove with: /approve <ID> | <English answer>`);
+    return reliableText(to, `📥 *Questions awaiting approval*\n${body}\n\nApprove with: /approve <ID> | <answer in the desired customer language>`);
   }
   if (cmd === '/approve') {
     const match = text.match(/^\/approve\s+(\S+)\s*\|\s*([\s\S]+)$/i);
-    if (!match) return reliableText(to, 'Usage: /approve <ID> | <English answer>');
+    if (!match) return reliableText(to, 'Usage: /approve <ID> | <approved answer>');
     const [, id, answer] = match;
-    if (!ai.isEnglishReply(answer)) return reliableText(to, 'Please provide the approved answer in English only. No answer was saved.');
     try {
       await knowledge.approve(id, answer, to);
       return reliableText(to, 'Approved. This answer is now available as grounded bot knowledge.');
@@ -409,8 +711,49 @@ async function handleOwnerCommand(to, text) {
       return reliableText(to, 'I could not approve that answer. Check the ID and try again.');
     }
   }
+  if (cmd === '/booking') {
+    const match = text.match(/^\/booking\s+(\S+)\s+(confirm|cancel)$/i);
+    if (!match) return reliableText(to, 'Usage: /booking <ID> confirm|cancel');
+    const [, id, action] = match;
+    let booking;
+    try {
+      booking = await records.getBookingById(id);
+      if (!booking) return reliableText(to, 'Booking not found.');
+      if (action.toLowerCase() === 'cancel') {
+        await sessions.set(to, { step: 'owner_booking_cancel_confirm', data: { id } });
+        return safeButtons(to, `Cancel booking ${id}? This will update its saved status.`, [
+          { id: 'confirm', title: 'Confirm cancel' },
+          { id: 'cancel', title: 'Keep booking' },
+        ]);
+      }
+      const updated = await records.setBookingStatus(id, 'confirmed', ['pending_owner_confirmation']);
+      if (!updated) return reliableText(to, 'Booking was not changed; it may already be confirmed or cancelled.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'records.owner_booking_update_failed');
+      return reliableText(to, 'I couldn’t update that booking. Please check the reference and try again.');
+    }
+    try {
+      await notifyBookingStatus(booking, 'confirmed');
+      return reliableText(to, `Booking ${id} marked confirmed and the customer was notified.`);
+    } catch (err) {
+      logger.error({ err: err.name, code: err.code }, 'records.booking_notification_failed');
+      return reliableText(to, `Booking ${id} is confirmed, but I couldn’t notify the customer. Please contact them directly.`);
+    }
+  }
   if (cmd === '/help' || cmd === '/commands') {
-    return reliableText(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/unanswered - review unclear questions\n/approve <ID> | <English answer> - approve a saved answer\n/handled <id> - mark a message handled\n/delete <id> - delete/mark handled\n/help - this message');
+    return reliableText(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/unanswered - review unclear questions\n/approve <ID> | <answer> - approve a saved answer\n/booking <ID> confirm|cancel - update a booking (cancel requires confirmation)\n/handled <id> - mark a message handled\n/delete <id> - request deletion (confirmation required)\n/resume <phone> - resume automated replies after handoff\n/help - this message');
+  }
+  if (cmd === '/resume') {
+    const phone = normalizePhone(arg);
+    if (!phone) return reliableText(to, 'Usage: /resume <phone number>');
+    localHandoffs.delete(phone);
+    try {
+      await records.clearHandoff(phone);
+      return reliableText(to, `Automated replies resumed for ${maskPhone(phone)}.`);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'handoff.resume_failed');
+      return reliableText(to, 'I could not update the handoff status. Please try again.');
+    }
   }
   return null;
 }
@@ -425,8 +768,10 @@ async function handleMessageInner(msg) {
   try {
     const to = msg.from;
     const input = parseInput(msg);
+    input.text = redactSensitiveText(input.text);
     let t = input.text.toLowerCase();
     const owner = isOwner(to);
+    if (!owner && input.type !== 'audio') await setCurrentUserText(to, input.text);
 
     if (isGroupMessage(msg) && config.groupMentionOnly && !isMentioned(msg)) {
       metrics.inc('groupSkips');
@@ -437,6 +782,13 @@ async function handleMessageInner(msg) {
     logEvent('message_in', { from: maskPhone(to), type: msg.type, hasId: Boolean(input.id), owner });
     await followup.cancel(to);
 
+    await safeMarkRead(msg.id);
+
+    if (!owner && (localHandoffs.has(String(to)) || await records.hasActiveHandoff(to))) {
+      logEvent('auto_reply_paused_for_handoff', { from: maskPhone(to) });
+      return;
+    }
+
     const limited = await rateLimit(to);
     if (limited !== 'ok') {
       metrics.inc('rateLimited');
@@ -446,8 +798,6 @@ async function handleMessageInner(msg) {
         return;
       }
     }
-
-    await safeMarkRead(msg.id);
 
     // Voice note / audio: transcribe, then reply like a normal text message.
     if (input.type === 'audio') {
@@ -469,16 +819,41 @@ async function handleMessageInner(msg) {
         metrics.inc('messagesHandled');
         return;
       }
-      input.text = transcript;
-      t = transcript.toLowerCase();
+      input.text = redactSensitiveText(transcript);
+      t = input.text.toLowerCase();
       logEvent('audio_transcribed', { from: maskPhone(to) });
       if (config.ownerPhone && !owner) {
-        const translation = await ai.translateToEnglish(transcript);
+        const translation = await ai.translateToEnglish(input.text);
+        const translated = translation !== input.text && ai.isEnglishReply(translation);
+        const transcriptLabel = translated ? 'English translation' : 'Original-language transcript (not translated)';
         await reliableText(config.ownerPhone, `🎙️ *Voice note from +${to}*
-English translation:
+${transcriptLabel}:
 ${translation.slice(0, 500)}`);
       }
     }
+    if (input.type === 'image') {
+      if (!config.aiEnabled || !config.geminiApiKey) {
+        await safeSend(to, 'I can’t read images right now. Please type the key details you want me to check.');
+        metrics.inc('messagesHandled');
+        return;
+      }
+      const media = await wa.downloadMedia(input.mediaId);
+      if (!media.ok) {
+        await safeSend(to, 'I couldn’t read that image. Please resend a clear image or type the key details.');
+        logEvent('image_download_failed', { from: maskPhone(to), reason: media.error || media.status });
+        metrics.inc('messagesHandled');
+        return;
+      }
+      const imageReply = await ai.generateImageReply(media.buffer, media.mimeType || input.mimeType, input.text, to);
+      if (!imageReply) {
+        await safeSend(to, 'I couldn’t read the key details clearly. Please send a clearer image or type the details.');
+      } else {
+        await safeSend(to, imageReply, { localize: false });
+      }
+      metrics.inc('messagesHandled');
+      return;
+    }
+    if (!owner && input.type === 'audio') await setCurrentUserText(to, input.text);
     const understanding = nlu.analyze(input.text);
 
     // Privacy: allow users to delete their stored data.
@@ -486,11 +861,11 @@ ${translation.slice(0, 500)}`);
       if (/^privacy$/i.test(input.text.trim())) {
         await safeSend(to, config.privacyNotice);
       } else {
-        await memory.remove(to);
-        ai.clearHistory(to);
-        const deleted = await messages.deleteForPhone(to);
-        await sessions.clear(to);
-        await safeSend(to, `Your saved conversation data has been removed.${deleted ? ` (${deleted} message record(s) deleted)` : ''}`);
+        await sessions.set(to, { step: 'delete_data_confirm', data: {} });
+        await safeButtons(to, 'Delete your saved chats, notes, tasks, and preferences? This cannot be undone. Booking requests will not be cancelled.', [
+          { id: 'confirm', title: 'Confirm delete' },
+          { id: 'cancel', title: 'Keep my data' },
+        ]);
       }
       metrics.inc('messagesHandled');
       return;
@@ -536,6 +911,13 @@ Message ID: ${msg.id || '-'}
       return;
     }
 
+    if (!owner && (understanding.urgent || understanding.sentiment === 'negative')) {
+      const outcome = await handleUrgentHandoff(to, input.text);
+      metrics.inc('messagesHandled');
+      logEvent('handled', { from: maskPhone(to), intent: outcome });
+      return;
+    }
+
     let intent = MENU_IDS.has(input.id) ? input.id : null;
     const session = await sessions.get(to);
 
@@ -551,14 +933,8 @@ Message ID: ${msg.id || '-'}
     if (!intent && session) {
       await continueMessageFlow(to, session, input);
       metrics.inc('messagesHandled');
-      await followup.schedule(to, "Just checking in. If you would like to continue, I am here to assist you.");
-      return;
-    }
-
-    if (!intent && understanding.urgent && !owner) {
-      const outcome = await handleUrgentHandoff(to, input.text);
-      metrics.inc('messagesHandled');
-      logEvent('handled', { from: maskPhone(to), intent: outcome });
+      const followupText = await ai.localizeText('Just checking in. Let me know if you would like to continue.', getCurrentUserText(to));
+      await followup.schedule(to, followupText);
       return;
     }
 
@@ -593,7 +969,8 @@ Message ID: ${msg.id || '-'}
       default: {
         const options = { away: !isWithinBusinessHours(), sentiment: understanding.sentiment, nlu: understanding };
         outcome = await handleFreeform(to, input.text, options);
-        await followup.schedule(to);
+        const followupText = await ai.localizeText('Just checking in. Let me know if you still need help.', getCurrentUserText(to));
+        await followup.schedule(to, followupText);
       }
     }
 
@@ -610,7 +987,11 @@ Message ID: ${msg.id || '-'}
       const to = msg?.from;
       if (err?.name === 'WhatsAppDeliveryError') throw err;
       if (to) {
-        const result = await wa.text(to, "I apologize, but something went wrong on my side. Please try again in a moment.");
+        const fallback = await ai.localizeText(
+          "Something went wrong on my side. Please try again in a moment.",
+          getCurrentUserText(to),
+        );
+        const result = await wa.text(to, fallback);
         if (!result.ok) throw Object.assign(new Error('WhatsApp error reply delivery failed'), { name: 'WhatsAppDeliveryError', code: result.status || result.error });
       }
     } catch (sendErr) {
@@ -658,7 +1039,7 @@ async function continueMessageFlow(to, s, input) {
       if (d.requestType === 'Appointment request') {
         s.step = 'appointment_details';
         await sessions.set(to, s);
-        return safeSend(to, 'What date and time would you prefer? Type *skip* if you already included that in your request.');
+        return safeSend(to, 'What service or meeting do you need, and what date and time would you prefer?');
       }
       s.step = 'message';
       await sessions.set(to, s);
@@ -674,18 +1055,117 @@ async function continueMessageFlow(to, s, input) {
       return followUpButtonsOrConfirm(to, summary(d) + '\n\nGood to send?');
 
     case 'appointment_details':
-      if (t !== 'skip' && text.length > MAX_MESSAGE_LEN) {
-        return safeSend(to, `Please keep the preferred date and time under ${MAX_MESSAGE_LEN} characters, or type skip.`);
+      if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service and preferred date/time under ${MAX_MESSAGE_LEN} characters.`);
+      if (!containsDateTime(text)) return safeSend(to, 'What date and time would you prefer?');
+      d.preferredDateTime = text;
+      d.service = serviceFromRequest(d.initialRequest);
+      if (!d.service) {
+        s.step = 'appointment_service';
+        await sessions.set(to, s);
+        return safeSend(to, 'What service or meeting topic is this request for?');
       }
-      d.message = d.initialRequest;
-      if (t !== 'skip' && text) d.message += `\nPreferred date and time: ${text}`;
+      d.message = `Service: ${d.service}\nPreferred date and time: ${d.preferredDateTime}`;
       s.step = 'confirm';
       await sessions.set(to, s);
-      return followUpButtonsOrConfirm(to, `${summary(d)}\n\nThe owner must confirm availability. Would you like me to send this request?`);
+      return followUpButtonsOrConfirm(to, `${summary(d)}\n\nThe owner must confirm availability. Send this request?`);
+
+    case 'appointment_service':
+      if (text.length < 2) return safeSend(to, 'What service or meeting topic should I include?');
+      if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service or meeting topic under ${MAX_MESSAGE_LEN} characters.`);
+      d.service = text;
+      d.message = `Service: ${d.service}\nPreferred date and time: ${d.preferredDateTime}`;
+      s.step = 'confirm';
+      await sessions.set(to, s);
+      return followUpButtonsOrConfirm(to, `${summary(d)}\n\nThe owner must confirm availability. Send this request?`);
 
     case 'confirm':
       if (input.id === 'confirm' || /^(yes|y|confirm|ok|okay|send)$/i.test(text)) return finalise(to, s);
       return followUpButtonsOrConfirm(to, 'Please confirm: would you like me to send this message, or cancel it?');
+
+    case 'delete_data_confirm':
+      if (input.id === 'confirm' || /^(yes|y|confirm)$/i.test(text)) {
+        await records.deleteUserData(to);
+        await memory.remove(to);
+        ai.clearHistory(to);
+        await followup.cancel(to);
+        await sessions.clear(to);
+        currentUserText.delete(String(to));
+        localHandoffs.delete(String(to));
+        await safeSend(to, 'Your saved chats, notes, tasks, and preferences have been deleted. Booking requests were not changed.', { logConversation: false });
+        return;
+      }
+      if (/^(no|n|keep|cancel)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'Your data has not been deleted. You can continue using the assistant.');
+
+    case 'delete_item_confirm':
+      if (input.id === 'confirm' || /^(yes|y|confirm|delete)$/i.test(text)) {
+        const deleted = await records.deleteItem(to, d.id);
+        await sessions.clear(to);
+        return safeSend(to, deleted ? `Deleted ${d.kind} ${d.id}.` : 'That saved item was not found; nothing was deleted.');
+      }
+      if (/^(no|n|keep|cancel)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'Nothing was deleted. Your saved item is unchanged.');
+
+    case 'task_done_confirm':
+      if (input.id === 'confirm' || /^(yes|y|confirm|done)$/i.test(text)) {
+        const updated = await records.markTaskDone(to, d.id);
+        await sessions.clear(to);
+        return safeSend(to, updated ? 'Task marked complete.' : 'I couldn’t update that task; it may already be complete.');
+      }
+      if (/^(no|n|keep|cancel)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'The task remains open.');
+
+    case 'booking_cancel_confirm':
+      if (input.id === 'confirm' || /^(yes|y|confirm)$/i.test(text)) {
+        const cancelled = await records.cancelBooking(to, d.id);
+        await sessions.clear(to);
+        if (cancelled && config.ownerPhone && !isOwner(to)) {
+          try {
+            await reliableText(config.ownerPhone, `Booking ${d.id} was cancelled by the customer +${to}.`);
+          } catch (err) {
+            logger.error({ err: err.name, code: err.code }, 'records.booking_owner_notification_failed');
+          }
+        }
+        return safeSend(to, cancelled
+          ? `Booking ${d.id} is marked cancelled.`
+          : 'I couldn’t update that booking; please check its current status.');
+      }
+      if (/^(no|n|keep|cancel)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'The booking was not changed.');
+
+    case 'owner_delete_confirm':
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That confirmation is no longer available.');
+      }
+      if (input.id === 'confirm' || /^(yes|y|confirm|delete)$/i.test(text)) {
+        const deleted = await messages.deleteById(d.id);
+        await sessions.clear(to);
+        return safeSend(to, deleted ? `Deleted message ${d.id}.` : `Could not find message ${d.id}; nothing was deleted.`);
+      }
+      if (/^(no|n|keep|cancel)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'The message was not deleted.');
+
+    case 'owner_booking_cancel_confirm':
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That confirmation is no longer available.');
+      }
+      if (input.id === 'confirm' || /^(yes|y|confirm|cancel)$/i.test(text)) {
+        const booking = await records.getBookingById(d.id);
+        const updated = await records.setBookingStatus(d.id, 'cancelled', ['pending_owner_confirmation', 'confirmed']);
+        await sessions.clear(to);
+        if (!updated) return safeSend(to, 'Booking status was not updated; it may already be cancelled.');
+        try {
+          await notifyBookingStatus(booking, 'cancelled');
+          return safeSend(to, `Booking ${d.id} marked cancelled and the customer was notified.`);
+        } catch (err) {
+          logger.error({ err: err.name, code: err.code }, 'records.booking_notification_failed');
+          return safeSend(to, `Booking ${d.id} is cancelled, but I couldn’t notify the customer.`);
+        }
+      }
+      if (/^(no|n|keep)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'The booking was not changed.');
 
     default:
       await sessions.clear(to);
@@ -695,28 +1175,43 @@ async function continueMessageFlow(to, s, input) {
 }
 
 async function followUpButtonsOrConfirm(to, body) {
-  const result = await wa.buttons(to, body, [
+  const result = await safeButtons(to, body, [
     { id: 'confirm', title: 'Send message' },
     { id: 'cancel', title: 'Cancel' },
   ]);
   if (!result.ok) {
-    await safeSend(to, `${body}\n\nReply with *yes* to send, or *cancel* to stop.`);
+    const conciseBody = String(body || '').replace(/\s+/g, ' ').slice(0, 450);
+    await safeSend(to, `${conciseBody}\nReply with *yes* to send, or *cancel* to stop.`);
   }
   return result;
 }
 
 function summary(d) {
   const contactLine = d.contact ? `\n📇 Contact: ${d.contact}` : '';
-  const requestLine = d.requestType ? `📌 ${d.requestType} — owner must confirm availability\n` : '';
-  return `📋 *MESSAGE PREVIEW*\n${C.LINE}\n${requestLine}👤 ${d.name}${contactLine}\n💬 ${d.message}\n${C.LINE}`;
+  const requestLine = d.requestType
+    ? `📌 ${d.requestType}${d.bookingId ? ` (${d.bookingId})` : ''} — owner confirmation required`
+    : '📌 Message for the owner';
+  return `${requestLine}\n👤 ${d.name}${contactLine}\n💬 ${String(d.message || '').replace(/\s+/g, ' ').slice(0, 600)}`;
 }
 
 async function finalise(to, s) {
   const d = s.data;
   const id = d.submissionId || `MSG-${randomBytes(4).toString('hex').toUpperCase()}`;
-  if (!d.submissionId) {
+  if (!d.submissionId || (d.requestType && mongo.isEnabled() && !d.bookingId)) {
     d.submissionId = id;
+    if (d.requestType && mongo.isEnabled()) d.bookingId = `BKG-${randomBytes(4).toString('hex').toUpperCase()}`;
     await sessions.set(to, { step: 'confirm', data: d });
+  }
+
+  if (d.requestType && mongo.isEnabled()) {
+    await records.createBookingRequest({
+      id: d.bookingId,
+      phone: to,
+      name: d.name,
+      contact: d.contact || '',
+      service: d.service,
+      preferredDateTime: d.preferredDateTime,
+    });
   }
 
   const saved = await messages.saveMessage({
@@ -731,11 +1226,10 @@ async function finalise(to, s) {
   if (!saved && mongo.isEnabled()) throw new Error('MongoDB did not persist the message submission');
   await sessions.clear(to);
   const warn = saved ? '' : '\n\n_(There was an issue saving this message on my side, but it may still have been delivered.)_';
-  await safeSend(to,
-    `Your message has been received. I will get back to you as soon as possible.
-Reference: *${id}*
-
-${summary(d)}${warn}`);
+  const confirmation = d.requestType
+    ? `Your appointment request was sent to the owner. It is not booked until they confirm.${d.bookingId ? ` Reference: ${d.bookingId}.` : ''}`
+    : `Your message was received. Reference: ${id}.`;
+  await safeSend(to, `${confirmation}${warn}`);
 
   if (config.ownerPhone && !isOwner(to)) {
     await reliableText(config.ownerPhone, `🔔 *New message ${id}*\n📱 +${to}\n\n${summary(d)}`);
@@ -748,4 +1242,11 @@ ${summary(d)}${warn}`);
 function setRateLimitEnabled(v) { rateLimitEnabled = Boolean(v); rate.clear(); }
 function clearRateLimits() { rate.clear(); }
 
-module.exports = { handleMessage, parseInput, keywordIntent, _test: { rateLimit, summary, lastMessages, setRateLimitEnabled, clearRateLimits } };
+module.exports = {
+  handleMessage, parseInput, keywordIntent,
+  _test: {
+    rateLimit, summary, lastMessages, setRateLimitEnabled, clearRateLimits,
+    clearLocalState: () => { localHandoffs.clear(); currentUserText.clear(); },
+    containsDateTime, serviceFromRequest,
+  },
+};

@@ -1,0 +1,239 @@
+const { randomBytes } = require('crypto');
+const mongo = require('./mongo');
+const { redactSensitiveText } = require('../utils/privacy');
+const { maskPhone } = require('../utils/format');
+
+function requireMongo() {
+  if (!mongo.isEnabled()) throw new Error('MongoDB is required for this request');
+}
+
+function createId(prefix) {
+  return `${prefix}-${randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+async function saveItem(phone, text, kind = 'note') {
+  requireMongo();
+  const content = redactSensitiveText(text).trim().slice(0, 900);
+  if (!content) throw new Error('A non-empty note or task is required');
+  const now = new Date();
+  const record = {
+    _id: createId(kind === 'task' ? 'TASK' : 'NOTE'),
+    phone: String(phone),
+    kind: kind === 'task' ? 'task' : 'note',
+    text: content,
+    status: kind === 'task' ? 'open' : 'saved',
+    created_at: now,
+    updated_at: now,
+  };
+  await (await mongo.collection('saved_items')).insertOne(record);
+  return record;
+}
+
+async function listItems(phone, kind, limit = 5) {
+  requireMongo();
+  const filter = { phone: String(phone) };
+  if (kind) filter.kind = kind;
+  if (kind === 'task') filter.status = 'open';
+  return (await mongo.collection('saved_items'))
+    .find(filter, { projection: { _id: 1, kind: 1, text: 1, status: 1, created_at: 1 } })
+    .sort({ created_at: -1 })
+    .limit(Math.min(10, Math.max(1, Number(limit) || 5)))
+    .toArray();
+}
+
+async function findItem(phone, id) {
+  requireMongo();
+  return (await mongo.collection('saved_items')).findOne(
+    { _id: String(id), phone: String(phone) },
+    { projection: { _id: 1, kind: 1, text: 1, status: 1 } },
+  );
+}
+
+async function markTaskDone(phone, id) {
+  requireMongo();
+  const result = await (await mongo.collection('saved_items')).updateOne(
+    { _id: String(id), phone: String(phone), kind: 'task', status: 'open' },
+    { $set: { status: 'done', updated_at: new Date() } },
+  );
+  return result.matchedCount > 0;
+}
+
+async function deleteItem(phone, id) {
+  requireMongo();
+  const result = await (await mongo.collection('saved_items')).deleteOne({ _id: String(id), phone: String(phone) });
+  return result.deletedCount > 0;
+}
+
+async function savePreference(phone, value) {
+  requireMongo();
+  const preference = redactSensitiveText(value).trim().slice(0, 300);
+  if (!preference) throw new Error('A non-empty preference is required');
+  const now = new Date();
+  await (await mongo.collection('user_preferences')).updateOne(
+    { _id: String(phone) },
+    { $addToSet: { preferences: preference }, $set: { updated_at: now }, $setOnInsert: { created_at: now } },
+    { upsert: true },
+  );
+  return preference;
+}
+
+async function getPreferences(phone) {
+  requireMongo();
+  const record = await (await mongo.collection('user_preferences')).findOne(
+    { _id: String(phone) },
+    { projection: { preferences: 1 } },
+  );
+  return Array.isArray(record?.preferences) ? record.preferences : [];
+}
+
+async function recordConversation(phone, role, text) {
+  if (!mongo.isEnabled()) return false;
+  const content = redactSensitiveText(text).trim().slice(0, 900);
+  if (!content) return false;
+  await (await mongo.collection('conversation_messages')).insertOne({
+    phone: String(phone),
+    role: role === 'assistant' ? 'assistant' : 'user',
+    text: content,
+    created_at: new Date(),
+  });
+  return true;
+}
+
+async function recentConversation(phone, limit = 8) {
+  requireMongo();
+  return (await mongo.collection('conversation_messages'))
+    .find({ phone: String(phone) }, { projection: { role: 1, text: 1, created_at: 1 } })
+    .sort({ created_at: -1 })
+    .limit(Math.min(12, Math.max(1, Number(limit) || 8)))
+    .toArray();
+}
+
+async function findOrder(phone, id) {
+  requireMongo();
+  const record = await (await mongo.collection('orders')).findOne({
+    $and: [
+      { $or: [{ _id: String(id) }, { order_id: String(id) }] },
+      { $or: [{ phone: String(phone) }, { customer_phone: String(phone) }] },
+    ],
+  }, { projection: { _id: 1, order_id: 1, status: 1, updated_at: 1 } });
+  return record || null;
+}
+
+async function findBooking(phone, id) {
+  requireMongo();
+  return (await mongo.collection('bookings')).findOne(
+    { _id: String(id), phone: String(phone) },
+    { projection: { _id: 1, status: 1, service: 1, preferred_date_time: 1, updated_at: 1 } },
+  );
+}
+
+async function getBookingById(id) {
+  requireMongo();
+  return (await mongo.collection('bookings')).findOne(
+    { _id: String(id) },
+    { projection: { _id: 1, phone: 1, name: 1, service: 1, preferred_date_time: 1, status: 1 } },
+  );
+}
+
+async function setBookingStatus(id, status, allowedFrom) {
+  requireMongo();
+  const result = await (await mongo.collection('bookings')).updateOne(
+    { _id: String(id), status: { $in: allowedFrom } },
+    { $set: { status: String(status), updated_at: new Date() } },
+  );
+  return result.matchedCount > 0;
+}
+
+async function createBookingRequest({ id, phone, name, contact, service, preferredDateTime }) {
+  requireMongo();
+  const now = new Date();
+  const record = {
+    _id: String(id || createId('BKG')),
+    phone: String(phone),
+    name: redactSensitiveText(name).trim().slice(0, 80),
+    contact: redactSensitiveText(contact).trim().slice(0, 120),
+    service: redactSensitiveText(service).trim().slice(0, 300),
+    preferred_date_time: redactSensitiveText(preferredDateTime).trim().slice(0, 300),
+    status: 'pending_owner_confirmation',
+    created_at: now,
+    updated_at: now,
+  };
+  await (await mongo.collection('bookings')).updateOne(
+    { _id: record._id },
+    { $setOnInsert: record },
+    { upsert: true },
+  );
+  return record;
+}
+
+async function cancelBooking(phone, id) {
+  requireMongo();
+  const result = await (await mongo.collection('bookings')).updateOne(
+    { _id: String(id), phone: String(phone), status: { $in: ['pending_owner_confirmation', 'confirmed'] } },
+    { $set: { status: 'cancelled', updated_at: new Date() } },
+  );
+  return result.matchedCount > 0;
+}
+
+async function setHandoff(phone, reason) {
+  requireMongo();
+  const now = new Date();
+  await (await mongo.collection('human_handoffs')).updateOne(
+    { _id: String(phone) },
+    { $set: { status: 'active', reason: String(reason || 'human requested').slice(0, 200), updated_at: now }, $setOnInsert: { created_at: now } },
+    { upsert: true },
+  );
+}
+
+async function hasActiveHandoff(phone) {
+  if (!mongo.isEnabled()) return false;
+  const record = await (await mongo.collection('human_handoffs')).findOne({ _id: String(phone), status: 'active' });
+  return Boolean(record);
+}
+
+async function clearHandoff(phone) {
+  requireMongo();
+  const result = await (await mongo.collection('human_handoffs')).updateOne(
+    { _id: String(phone), status: 'active' },
+    { $set: { status: 'resolved', updated_at: new Date() } },
+  );
+  return result.matchedCount > 0;
+}
+
+async function deleteUserData(phone) {
+  requireMongo();
+  const sender = String(phone);
+  const maskedPhone = maskPhone(sender);
+  return mongo.transaction(async (database, session) => {
+    const unanswered = database.collection('unanswered_questions');
+    const unansweredRows = await unanswered.find(
+      { masked_phone: maskedPhone },
+      { projection: { _id: 1 }, session },
+    ).toArray();
+    const questionIds = unansweredRows.map((row) => row._id);
+    const results = await Promise.all([
+      database.collection('messages').deleteMany({ phone: sender }, { session }),
+      database.collection('conversation_messages').deleteMany({ phone: sender }, { session }),
+      database.collection('saved_items').deleteMany({ phone: sender }, { session }),
+      database.collection('user_preferences').deleteOne({ _id: sender }, { session }),
+      database.collection('webhook_events').deleteMany({ sender }, { session }),
+      database.collection('outbound_messages').deleteMany({ recipient: sender }, { session }),
+      database.collection('unanswered_questions').deleteMany({ masked_phone: maskedPhone }, { session }),
+      database.collection('conversation_memory').deleteOne({ _id: sender }, { session }),
+      database.collection('sessions').deleteOne({ _id: sender }, { session }),
+      database.collection('followups').deleteOne({ _id: sender }, { session }),
+      database.collection('human_handoffs').deleteOne({ _id: sender }, { session }),
+      questionIds.length
+        ? database.collection('reply_feedback').deleteMany({ question_id: { $in: questionIds } }, { session })
+        : Promise.resolve({ deletedCount: 0 }),
+    ]);
+    return results.reduce((sum, result) => sum + Number(result.deletedCount || 0), 0);
+  });
+}
+
+module.exports = {
+  saveItem, listItems, markTaskDone, deleteItem, savePreference, getPreferences,
+  findItem,
+  recordConversation, recentConversation, findOrder, findBooking, createBookingRequest,
+  getBookingById, setBookingStatus, cancelBooking, setHandoff, hasActiveHandoff, clearHandoff, deleteUserData,
+};

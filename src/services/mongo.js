@@ -4,7 +4,8 @@ const COLLECTIONS = new Set([
   'messages', 'sessions', 'conversation_memory', 'rag_index',
   'webhook_events', 'dedupe_keys', 'outbound_messages', 'followups',
   'unanswered_questions', 'approved_knowledge', 'reply_feedback',
-  'sender_locks', 'webhook_sequences',
+  'sender_locks', 'webhook_sequences', 'saved_items', 'user_preferences',
+  'conversation_messages', 'orders', 'bookings', 'human_handoffs',
 ]);
 let client = null;
 let database = null;
@@ -76,6 +77,16 @@ async function connect() {
         nextDatabase.collection('sender_locks').createIndex({ lease_until: 1 }, { expireAfterSeconds: 0 }),
         nextDatabase.collection('unanswered_questions').createIndex({ status: 1, created_at: -1 }),
         nextDatabase.collection('approved_knowledge').createIndex({ normalized_question: 1 }, { unique: true }),
+        nextDatabase.collection('saved_items').createIndex({ phone: 1, kind: 1, status: 1, created_at: -1 }),
+        nextDatabase.collection('conversation_messages').createIndex({ phone: 1, created_at: -1 }),
+        nextDatabase.collection('conversation_messages').createIndex(
+          { created_at: 1 },
+          { expireAfterSeconds: Math.max(1, Number(config.messageRetentionDays) || 30) * 24 * 60 * 60 },
+        ),
+        nextDatabase.collection('orders').createIndex({ customer_phone: 1, order_id: 1 }),
+        nextDatabase.collection('orders').createIndex({ phone: 1, order_id: 1 }),
+        nextDatabase.collection('bookings').createIndex({ phone: 1, status: 1, created_at: -1 }),
+        nextDatabase.collection('human_handoffs').createIndex({ status: 1, updated_at: -1 }),
       ]);
       await nextDatabase.command({ ping: 1 });
       client = nextClient;

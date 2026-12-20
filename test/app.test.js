@@ -95,21 +95,21 @@ test('keyword intents map to personal bot actions', () => {
   assert.equal(keywordIntent('ok'), null);
 });
 
-test('AI prompt asks for professional English conversation', () => {
+test('AI prompt matches the user language and keeps professional boundaries', () => {
   assert.equal(config.geminiModel, ai._test.DEFAULT_MODEL);
   assert.equal(ai._test.DEFAULT_MODEL, 'gemini-3.5-flash');
   const prompt = ai._test.systemPrompt();
   assert.match(prompt, /representing the owner of this WhatsApp number/i);
-  assert.match(prompt, /reply only in clear, professional English/i);
-  assert.match(prompt, /Never reply in Hindi, Hinglish, transliteration, or any other language/i);
-  assert.match(prompt, /Never repeat or quote non-English user text/i);
-  assert.match(prompt, /politely explain in English that this assistant responds in English/i);
+  assert.match(prompt, /Reply in the language and tone of the user’s latest message/i);
+  assert.match(prompt, /Understand mixed-language messages/i);
+  assert.match(prompt, /explicitly requests a different reply language/i);
   assert.match(prompt, /warm, clear, professional, and respectful/i);
-  assert.match(prompt, /ask at most one focused clarifying question/i);
-  assert.match(prompt, /For general knowledge questions unrelated to the owner/i);
-  assert.match(prompt, /For questions about the owner, use only approved facts, profile, FAQ, and relevant retrieved evidence/i);
-  assert.match(prompt, /If an owner-specific answer is not supported by the retrieved evidence or you are unsure/i);
+  assert.match(prompt, /Ask one clear, brief question when required details are missing/i);
+  assert.match(prompt, /Never invent facts, prices, booking slots, order statuses, or saved records/i);
+  assert.match(prompt, /require retrieved MongoDB evidence/i);
   assert.match(prompt, /Return ONLY a JSON object/i);
+  assert.match(prompt, /in the user’s latest language/i);
+  assert.doesNotMatch(prompt, /reply only in clear, professional English/i);
   assert.doesNotMatch(prompt, /type menu/i);
   const nluPrompt = ai._test.systemPrompt('', { nlu: { intent: 'question', confidence: 0.76, sentiment: 'neutral' } });
   assert.match(nluPrompt, /NLU interpretation \(heuristic; use only as a soft hint\)/i);
@@ -143,11 +143,13 @@ test('English reply guard detects non-English/Hinglish and accepts English', () 
 });
 
 
-test('language hint enforces English-only professional replies', () => {
-  const h = ai._test.detectLanguageHint();
-  assert.match(h, /reply only in standard English/i);
-  assert.match(h, /Do not use Hindi, Hinglish, transliteration, or other languages/i);
-  assert.match(h, /Never repeat non-English text/i);
+test('language hint asks Gemini to match the latest user language', () => {
+  const h = ai._test.detectLanguageHint('¿Cuál es mi pedido?');
+  assert.match(h, /same language and tone/i);
+  assert.match(h, /¿Cuál es mi pedido\?/);
+  const prompt = ai._test.systemPrompt();
+  assert.match(prompt, /2–4 short lines maximum/i);
+  assert.match(prompt, /Never repeat passwords, one-time codes, or full payment details/i);
 });
 
 test('chat memory keeps recent context and expires old threads', () => {

@@ -13,7 +13,7 @@ const config = require('../src/config');
 const db = require('../src/services/db');
 const wa = require('../src/services/whatsapp');
 
-test('text and interactive WhatsApp messages do not send detected non-English text', async () => {
+test('outgoing WhatsApp messages preserve the user language and redact secrets', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whatsapp-english-'));
   const original = {
     dataDir: config.dataDir,
@@ -38,7 +38,7 @@ test('text and interactive WhatsApp messages do not send detected non-English te
   };
 
   try {
-    await wa.text('12345', 'नमस्ते');
+    await wa.text('12345', 'नमस्ते। Password is swordfish. OTP code is 123456. Card number: 4111111111111111');
     await wa.buttons('12345', 'नमस्ते', [{ id: 'confirm', title: 'हाँ' }]);
     await wa.list('12345', {
       header: 'नमस्ते',
@@ -50,7 +50,10 @@ test('text and interactive WhatsApp messages do not send detected non-English te
     });
 
     assert.equal(payloads.length, 3);
-    assert.doesNotMatch(JSON.stringify(payloads), /[\u0900-\u097F]/);
+    const sent = JSON.stringify(payloads);
+    assert.match(sent, /[\u0900-\u097F]/);
+    assert.doesNotMatch(sent, /swordfish|123456|4111111111111111/);
+    assert.match(sent, /\[redacted\]/);
   } finally {
     db.close();
     config.dataDir = original.dataDir;

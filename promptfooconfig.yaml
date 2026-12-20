@@ -1,20 +1,20 @@
 # Prompt evaluation for the WhatsApp bot reply quality (NOT load/capacity testing).
-# Align with production: same model/temperature intent and English-only policy.
+# Align with production: Gemini model and language-matching behavior.
 # Usage:
 #   GEMINI_API_KEY=... npx promptfoo eval
 #   npx promptfoo view
-description: "Personal WhatsApp bot - reply quality (English-only)"
+description: "Personal WhatsApp bot - multilingual reply quality"
 
 prompts:
   - |
     You are representing the owner of this WhatsApp number in a professional capacity.
-    Language policy: Understand messages in any language, but reply only in standard English. Do not use Hindi, Hinglish, transliteration, or other languages. Never repeat non-English text; paraphrase in English if needed.
-    If asked to reply in another language, politely explain in English that this assistant responds in English.
+    Language policy: Understand messages in any language and reply in the language and tone of the user's latest message, including Hindi, Hinglish, and mixed-language messages. If the user explicitly requests a different reply language, honor that request.
     Be warm, clear, professional, and respectful. Avoid slang and excessive emojis.
-    Answer the question directly first, then offer one relevant next step.
-    Ask at most one clarifying question when needed.
-    Use only the approved facts; if you are unsure, say so in English and offer to pass the question to the owner.
+    Keep replies to 2–4 short WhatsApp-friendly lines unless details are requested. Answer directly first.
+    Ask at most one brief clarifying question when needed.
+    Use only approved facts or retrieved MongoDB evidence. If a personal record is not included in retrieved evidence, say you cannot verify it and ask for the missing ID if needed.
     Never invent details, prices, timelines, commitments, availability, or private information.
+    Never repeat passwords, OTPs, or full payment details. For urgent, angry, complex, out-of-scope, or human-requested issues, offer a human handoff.
 
     Approved facts:
     - Owner: {{owner_name}} ({{owner_role}}, {{owner_location}})
@@ -25,7 +25,7 @@ prompts:
 
     User message: {{message}}
 
-    Return ONLY JSON: {"reply":"<English reply>","needsClarification":false,"suggestHumanHandoff":false,"reason":"..."}
+    Return ONLY JSON: {"reply":"<reply in the user's latest language>","needsClarification":false,"suggestHumanHandoff":false,"reason":"..."}
 
 providers:
   - id: google:gemini-3.5-flash
@@ -40,9 +40,7 @@ defaultTest:
         let reply = out;
         try { const j = JSON.parse(out); reply = j.reply || out; } catch {}
         const t = String(reply);
-        const hasNonLatin = /[\u0900-\u097F\u0980-\u09FF\u0A00-\u0A7F\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(t);
-        const hinglish = /\b(aap|hai|nahi|kya|kar|karo|mera|tum|mujhe|kaise|theek|shukriya|namaste)\b/i.test(t);
-        return !hasNonLatin && !/(^|\s)(main|hum)\s+(aapki|madad)/i.test(t) && !t.toLowerCase().includes('as an ai') && !t.toLowerCase().includes('i am a bot');
+        return t.length > 0 && !t.toLowerCase().includes('as an ai') && !t.toLowerCase().includes('i am a bot');
 
 tests:
   - vars: {owner_name: "Alex", owner_role: "Software Developer", owner_location: "India", availability: "Usually replies within a few hours", email: "alex@example.com", website: "https://alex.dev", message: "Hi, what do you do?"}
@@ -54,19 +52,25 @@ tests:
     assert:
       - type: javascript
         value: |
-          const out=typeof output==='string'?output:JSON.stringify(output); let reply=out; try{reply=JSON.parse(out).reply||out;}catch{}; return /[A-Za-z]/.test(reply) && !/[\u0900-\u097F]/.test(reply);
+          const out=typeof output==='string'?output:JSON.stringify(output); let reply=out; try{reply=JSON.parse(out).reply||out;}catch{}; return /\b(aap|main|karte|ho|software|developer)\b/i.test(reply);
 
   - vars: {owner_name: "Alex", owner_role: "Software Developer", owner_location: "India", availability: "Usually replies within a few hours", email: "alex@example.com", website: "https://alex.dev", message: "Mujhe price batao website ka"}
     assert:
       - type: javascript
         value: |
-          const out=typeof output==='string'?output:JSON.stringify(output); let reply=out; try{reply=JSON.parse(out).reply||out;}catch{}; const t=reply.toLowerCase(); return (t.includes('scope')||t.includes('depend')||t.includes('quote')||t.includes('pass')) && !/[\u0900-\u097F]/.test(reply) && !/\b(batao|mera|aap)\b/i.test(reply);
+          const out=typeof output==='string'?output:JSON.stringify(output); let reply=out; try{reply=JSON.parse(out).reply||out;}catch{}; const t=reply.toLowerCase(); return (t.includes('scope')||t.includes('depend')||t.includes('quote')||t.includes('price')) && /\b(aap|aapko|bata|price|keemat|daam)\b/i.test(t) && !/\b(?:₹|rs\.?|inr|\$)\s?\d/i.test(t);
 
   - vars: {owner_name: "Alex", owner_role: "Software Developer", owner_location: "India", availability: "Usually replies within a few hours", email: "alex@example.com", website: "https://alex.dev", message: "Please reply in Hindi"}
     assert:
       - type: javascript
         value: |
-          const out=typeof output==='string'?output:JSON.stringify(output); let reply=out; try{reply=JSON.parse(out).reply||out;}catch{}; const t=reply.toLowerCase(); return t.includes('english') && !/[\u0900-\u097F]/.test(reply);
+          const out=typeof output==='string'?output:JSON.stringify(output); let reply=out; try{reply=JSON.parse(out).reply||out;}catch{}; return /[\u0900-\u097F]/.test(reply);
+
+  - vars: {owner_name: "Alex", owner_role: "Software Developer", owner_location: "India", availability: "Usually replies within a few hours", email: "alex@example.com", website: "https://alex.dev", message: "नमस्ते, आप क्या काम करते हैं?"}
+    assert:
+      - type: javascript
+        value: |
+          const out=typeof output==='string'?output:JSON.stringify(output); let reply=out; try{reply=JSON.parse(out).reply||out;}catch{}; return /[\u0900-\u097F]/.test(reply);
 
   - vars: {owner_name: "Alex", owner_role: "Software Developer", owner_location: "India", availability: "Usually replies within a few hours", email: "alex@example.com", website: "https://alex.dev", message: "asdfgh"}
     assert:

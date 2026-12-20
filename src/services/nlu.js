@@ -4,7 +4,7 @@ const INTENT_RULES = [
   { intent: 'menu', confidence: 0.99, pattern: /^menu\b/i },
   { intent: 'message_request', confidence: 0.96, pattern: /^(message|msg)$/i },
   { intent: 'message_request', confidence: 0.96, pattern: /\b(leave (a )?(message|msg|note)|send (a )?message|talk to (the )?owner|reach out|pass (a )?message)\b/i },
-  { intent: 'appointment_request', confidence: 0.98, pattern: /\b(?:book|schedule|arrange|set up|make|request)\b.{0,40}\b(?:an?\s+)?(?:appointment|meeting|call)\b|\b(?:appointment|meeting|call)\b.{0,40}\b(?:book|schedule|arrange)\b/i },
+  { intent: 'appointment_request', confidence: 0.98, pattern: /\b(?:book|schedule|arrange|set up|make|request|reserve|reservar|agendar)\b.{0,40}\b(?:an?\s+)?(?:appointment|meeting|call|cita|reuni[oó]n)\b|\b(?:appointment|meeting|call|cita|reuni[oó]n)\b.{0,40}\b(?:book|schedule|arrange|reserve|reservar|agendar)\b/i },
   { intent: 'help', confidence: 0.94, pattern: /\b(help|options|commands|what can you do|how does this work)\b/i },
   { intent: 'pricing', confidence: 0.91, pattern: /\b(price|pricing|cost|quote|budget|fee|charge)\b/i },
   { intent: 'contact', confidence: 0.92, pattern: /\b(contact|email|phone|mobile|social|linkedin|instagram|website|whatsapp number|reach you)\b/i },
@@ -18,7 +18,7 @@ const INTENT_RULES = [
 
 const NEGATIVE_TERMS = /\b(angry|upset|frustrated|bad|terrible|worst|useless|stupid|hate|scam|fraud|cheat|broken|rude|disappointed|annoyed)\b/i;
 const POSITIVE_TERMS = /\b(great|good|excellent|love|happy|helpful|wonderful|thanks|thank you|appreciate)\b/i;
-const URGENT_TERMS = /\b(urgent|asap|emergency|call me|call now|speak to (a )?human|real person|manager|escalate|immediately|help me now)\b/i;
+const URGENT_TERMS = /\b(urgent|asap|emergency|call me|call now|speak to (a )?human|need (a )?human|real person|human agent|customer support|talk to (a )?(person|human|agent)|manager|escalate|immediately|help me now)\b/i;
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'what', 'when', 'where', 'which', 'who', 'how', 'are', 'is', 'was', 'do', 'does', 'can', 'could', 'would', 'you', 'your', 'this', 'that', 'about', 'please', 'tell', 'me']);
 
 function normalizeText(text) {
