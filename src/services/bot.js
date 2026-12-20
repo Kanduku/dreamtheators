@@ -130,10 +130,12 @@ async function sendMenu(to) {
 async function safeMarkRead(messageId) {
   if (!messageId) return;
   try {
-    await wa.markRead(messageId);
+    const result = await wa.markRead(messageId);
+    if (!result?.ok) {
+      logger.warn({ status: result?.status, error: result?.error }, 'whatsapp.mark_read_failed');
+    }
   } catch (err) {
-    // non-fatal
-    console.warn('[bot] markRead failed:', err.message);
+    logger.warn({ err: err.message }, 'whatsapp.mark_read_failed');
   }
 }
 

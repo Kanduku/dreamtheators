@@ -41,24 +41,38 @@ async function isDuplicate(id) {
       const c = await redis.getClient();
       if (c) {
         const key = `dedupe:${id}`;
-        const set = await c.set(key, '1', 'PX', SEEN_TTL, 'NX');
-        return set !== 'OK';
+        return Boolean(await c.get(key));
       }
     } catch {}
   }
   if (db.getMode() === 'sqlite') {
-    const existing = db.kvGet('dedupe', id);
-    if (existing) return true;
-    db.kvSet('dedupe', id, { at: now }, SEEN_TTL);
-    return false;
+    return Boolean(db.kvGet('dedupe', id));
   }
   if (seen.size > 5000) {
     for (const [key, expires] of seen) if (expires < now) seen.delete(key);
   }
   const expires = seen.get(id);
-  if (expires && expires > now) return true;
+  return Boolean(expires && expires > now);
+}
+
+async function rememberMessage(id) {
+  if (!id) return;
+  const now = Date.now();
+  if (config.redisUrl) {
+    try {
+      const redis = require('../services/redis');
+      const c = await redis.getClient();
+      if (c) {
+        await c.set(`dedupe:${id}`, '1', 'PX', SEEN_TTL);
+        return;
+      }
+    } catch {}
+  }
+  if (db.getMode() === 'sqlite') {
+    db.kvSet('dedupe', id, { at: now }, SEEN_TTL);
+    return;
+  }
   seen.set(id, now + SEEN_TTL);
-  return false;
 }
 
 // 1) Verification handshake
@@ -106,13 +120,14 @@ router.post('/', async (req, res) => {
 
         for (const msg of value.messages || []) {
           if (await isDuplicate(msg.id)) continue;
-          metrics.inc('messagesIn');
           const enqueued = await enqueueWhatsAppMessage(msg);
           if (!enqueued) {
             // Last resort: do not ACK as safely queued.
             logger.error({ id: msg.id }, 'webhook.enqueue_failed');
             return res.status(503).json({ error: 'queue_unavailable' });
           }
+          await rememberMessage(msg.id);
+          metrics.inc('messagesIn');
         }
       }
     }

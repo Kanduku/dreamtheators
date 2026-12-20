@@ -95,7 +95,7 @@ function enqueueEvent(id, kind, payload) {
   const ts = now();
   try {
     d.prepare(`INSERT INTO events(id,kind,payload,status,attempts,next_at,created_at,updated_at)
-      VALUES(?,?,?,?,0,?,?,?,NULL) ON CONFLICT(id) DO NOTHING`).run(id, kind, JSON.stringify(payload), 'pending', ts, ts, ts);
+      VALUES(?,?,?,?,0,?,?,?) ON CONFLICT(id) DO NOTHING`).run(id, kind, JSON.stringify(payload), 'pending', ts, ts, ts);
     return true;
   } catch (err) { console.error('[db] enqueue failed:', err.message); return false; }
 }
