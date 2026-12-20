@@ -359,7 +359,7 @@ function extractAppointmentDateTime(text) {
 function serviceFromRequest(text) {
   return String(text || '')
     .replace(/\b(?:i|want|would|like|to|reservar|agendar|cita|reuni[oó]n)\b/gi, ' ')
-    .replace(/\b(?:please|can you|could you|book|schedule|arrange|request|make|fix|set up|an?|appointment|meeting|call|for|me|the|owner|at)\b/gi, ' ')
+    .replace(/\b(?:please|can you|could you|book|schedule|arrange|request|make|fix|set up|an?|appointment|meeting|call|for|me|the|owner|at|time|tome|date|day|slot|slots|available)\b/gi, ' ')
     .replace(/\b(?:today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/gi, ' ')
     .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
     .replace(/\s+/g, ' ')
@@ -417,8 +417,11 @@ async function handleUrgentHandoff(to, text) {
       logger.error({ err: err.name, code: err.code }, 'handoff.persist_failed');
     }
   }
-  await safeSend(to, 'I’ll connect you with a person to help. Automated replies are paused for this conversation.');
-  if (config.ownerPhone && !isOwner(to)) {
+  const canNotifyOwner = config.ownerPhone && !isOwner(to);
+  await safeSend(to, canNotifyOwner
+    ? 'This sounds time-sensitive, so the owner needs to respond directly. Automated replies are paused while they take over. If this is about an appointment, include your preferred day and time.'
+    : 'This needs a person to help, but I cannot notify the owner from this chat. Automated replies are paused; please contact the owner directly.');
+  if (canNotifyOwner) {
     await reliableText(config.ownerPhone,
       `🔴 *Urgent / human request*\nFrom: +${to}\nMessage: ${String(text || '').slice(0, 400)}\n\nReply to them directly on WhatsApp.`);
   }
@@ -1413,6 +1416,20 @@ async function startAppointmentFlow(to, initialRequest) {
   return beginAppointmentIdentity(to, session);
 }
 
+function appointmentFlowGuidance(text) {
+  const t = nlu.normalizeText(text).toLowerCase();
+  if (/\b(what|which|any|are there|do you have)\b.*\b(slot(?:s|\s+s)?|availability|available|openings?)\b/.test(t)) {
+    return 'I can’t see live appointment slots. The owner confirms availability. Which day and time would you prefer? For example, tomorrow at 5pm.';
+  }
+  if (/^(?:date|day|which day|on which day|what day|what date)[?.! ]*$/.test(t)) {
+    return 'Please choose a day and preferred time; I can’t see open slots or choose one for you. For example, tomorrow at 5pm. The owner will confirm availability.';
+  }
+  if (/^(?:i don.t understand(?: that)?|what do you mean)[?.! ]*$/.test(t)) {
+    return 'I’m asking which day and time works for you. For example, tomorrow at 5pm. I can’t see open slots; the owner will confirm availability.';
+  }
+  return null;
+}
+
 async function beginAppointmentIdentity(to, session) {
   session.step = 'name';
   await sessions.set(to, session);
@@ -1551,18 +1568,28 @@ async function continueMessageFlow(to, s, input) {
       await sessions.set(to, s);
       return followUpButtonsOrConfirm(to, summary(d) + '\n\nGood to send?');
 
-    case 'appointment_details':
+    case 'appointment_details': {
       if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service and preferred date/time under ${MAX_MESSAGE_LEN} characters.`);
+      const guidance = appointmentFlowGuidance(text);
+      if (guidance) return safeSend(to, guidance);
       d.service = d.service || serviceFromRequest(text);
-      if (!containsDateTime(text)) {
+      const dateHint = reminderDateHint(text);
+      const dateTimeText = `${d.dateHint || ''} ${text}`.trim();
+      if (!containsDateTime(dateTimeText)) {
+        if (dateHint) {
+          d.dateHint = dateHint;
+          await sessions.set(to, s);
+          return safeSend(to, `What time would work for ${dateHint.replace(/^on\s+/i, '')}? For example, 5pm. The owner will confirm availability.`);
+        }
         await sessions.set(to, s);
         return safeSend(to, d.service
-          ? 'What future date and time would you prefer? For example, tomorrow at 5pm.'
-          : 'What service is this for, and what future date and time would you prefer?');
+          ? 'I still need a future day and time, such as tomorrow at 5pm. I can’t see live slots; the owner confirms availability.'
+          : 'I still need the service or meeting topic and a future day and time, such as a website meeting tomorrow at 5pm.');
       }
-      const dueAt = parseReminderDueAt(text);
-      if (!dueAt) return safeSend(to, 'I could not confirm that as a future date and time. Please send a future time, such as tomorrow at 5pm.');
-      d.preferredDateTime = extractAppointmentDateTime(text);
+      const dueAt = parseReminderDueAt(dateTimeText);
+      if (!dueAt) return safeSend(to, 'I could not confirm that as a future date and time. Please send a future day and time, such as tomorrow at 5pm.');
+      d.preferredDateTime = extractAppointmentDateTime(dateTimeText);
+      delete d.dateHint;
       d.service = d.service || serviceFromRequest(d.initialRequest);
       if (!d.service) {
         s.step = 'appointment_service';
@@ -1570,8 +1597,11 @@ async function continueMessageFlow(to, s, input) {
         return safeSend(to, 'What service or meeting topic is this request for?');
       }
       return beginAppointmentIdentity(to, s);
+    }
 
-    case 'appointment_service':
+    case 'appointment_service': {
+      const guidance = appointmentFlowGuidance(text);
+      if (guidance) return safeSend(to, guidance);
       if (text.length < 2) return safeSend(to, 'What service or meeting topic should I include?');
       if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service or meeting topic under ${MAX_MESSAGE_LEN} characters.`);
       d.service = text;
@@ -1581,6 +1611,7 @@ async function continueMessageFlow(to, s, input) {
         return safeSend(to, 'What future date and time would you prefer? The owner will confirm availability.');
       }
       return beginAppointmentIdentity(to, s);
+    }
 
     case 'confirm':
       if (input.id === 'confirm' || /^(yes|y|confirm|ok|okay|send)$/i.test(text)) return finalise(to, s);

@@ -391,7 +391,9 @@ test('image messages are analyzed and returned with uncertainty preserved', asyn
 test('human handoff pauses subsequent automated replies', async () => {
   await bot.handleMessage(msg(USER, 'I need a human', 'wamid.handoff1'));
   const firstReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(firstReply.body, /connect you with a person/i);
+  assert.match(firstReply.body, /owner needs to respond directly/i);
+  assert.match(firstReply.body, /automated replies are paused/i);
+  assert.ok(calls.some((call) => call.type === 'text' && call.to === config.ownerPhone && /Urgent \/ human request/.test(call.body)));
   const repliesBefore = calls.filter((call) => call.type === 'text' && call.to === USER).length;
 
   await bot.handleMessage(msg(USER, 'Hello again', 'wamid.handoff2'));
@@ -582,6 +584,43 @@ test('"fix appointment" captures its proposed time and asks only for the missing
   assert.match(namePrompt.body, /May I have your name/i);
 
   await bot.handleMessage(msg(USER, 'cancel', 'wamid.appt-fix3'));
+});
+
+test('appointment flow explains availability questions and accepts a date followed by a time', async () => {
+  await bot.handleMessage(msg(USER, 'Fix the appointment tome', 'wamid.appt-help1'));
+  const opening = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(opening.body, /What service or meeting is this for/i);
+  assert.match(opening.body, /future date and time/i);
+
+  await bot.handleMessage(msg(USER, 'What slot s are available?', 'wamid.appt-help2'));
+  const availability = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(availability.body, /can’t see live appointment slots/i);
+  assert.match(availability.body, /owner confirms availability/i);
+
+  await bot.handleMessage(msg(USER, 'Date', 'wamid.appt-help3'));
+  const dateClarification = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(dateClarification.body, /choose a day and preferred time/i);
+
+  await bot.handleMessage(msg(USER, "I don't understand that", 'wamid.appt-help4'));
+  const explanation = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(explanation.body, /I’m asking which day and time works for you/i);
+
+  await bot.handleMessage(msg(USER, 'On which day', 'wamid.appt-help5'));
+  const dayClarification = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(dayClarification.body, /choose a day and preferred time/i);
+
+  await bot.handleMessage(msg(USER, 'tomorrow', 'wamid.appt-help6'));
+  const timeQuestion = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(timeQuestion.body, /What time would work for tomorrow/i);
+
+  await bot.handleMessage(msg(USER, '5pm', 'wamid.appt-help7'));
+  const serviceQuestion = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(serviceQuestion.body, /What service or meeting topic/i);
+
+  await bot.handleMessage(msg(USER, 'Website consultation', 'wamid.appt-help8'));
+  const nameQuestion = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(nameQuestion.body, /Website consultation on tomorrow at 5pm/i);
+  await bot.handleMessage(msg(USER, 'cancel', 'wamid.appt-help9'));
 });
 
 test('phone request does not expose unconfigured profile placeholders', async () => {
