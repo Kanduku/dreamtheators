@@ -3,7 +3,7 @@ services:
     name: personal-whatsapp-bot
     runtime: node
     plan: free
-    buildCommand: npm install
+    buildCommand: npm install && npm --prefix ../frontend ci && npm --prefix ../frontend run build
     startCommand: npm start
     healthCheckPath: /health
     envVars:
@@ -28,6 +28,8 @@ services:
       - key: AI_TIMEOUT_MS
         value: "15000"
       - key: MONGODB_URI
+        sync: false
+      - key: ADMIN_DASHBOARD_TOKEN
         sync: false
       - key: OWNER_PHONE
         sync: false

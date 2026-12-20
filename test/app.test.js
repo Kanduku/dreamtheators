@@ -20,6 +20,7 @@ const metrics = require('../src/services/metrics');
 const { saveMessage } = require('../src/services/messages');
 const { maskPhone } = require('../src/utils/format');
 const ai = require('../src/services/ai');
+const frontendBuild = path.resolve(__dirname, '../../frontend/build');
 
 let server, base;
 before(() => new Promise((resolve) => {
@@ -63,9 +64,33 @@ test('GET /webhook returns challenge for correct token', async () => {
   assert.equal(await r.text(), '777');
 });
 
+test('serves the owner dashboard when the frontend has been built', { skip: !fs.existsSync(frontendBuild) }, async () => {
+  const response = await fetch(`${base}/`);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /id="root"/);
+});
+
 test('GET /webhook rejects wrong token', async () => {
   const r = await fetch(`${base}/webhook?hub.mode=subscribe&hub.verify_token=nope&hub.challenge=1`);
   assert.equal(r.status, 403);
+});
+
+test('owner dashboard API requires a configured bearer key and MongoDB', async () => {
+  const previous = config.adminDashboardToken;
+  config.adminDashboardToken = '';
+  const unconfigured = await fetch(`${base}/api/admin/schedule`);
+  assert.equal(unconfigured.status, 503);
+  assert.equal((await unconfigured.json()).error, 'dashboard_not_configured');
+
+  config.adminDashboardToken = 'test-dashboard-key';
+  const unauthorized = await fetch(`${base}/api/admin/schedule`);
+  assert.equal(unauthorized.status, 401);
+  const unavailable = await fetch(`${base}/api/admin/schedule`, {
+    headers: { Authorization: 'Bearer test-dashboard-key' },
+  });
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).error, 'mongodb_required');
+  config.adminDashboardToken = previous;
 });
 
 test('POST /webhook rejects missing/invalid signature', async () => {
@@ -93,6 +118,13 @@ test('keyword intents map to personal bot actions', () => {
   assert.equal(keywordIntent('random nonsense'), null);
   assert.equal(keywordIntent('thanks'), null); // small talk is handled conversationally
   assert.equal(keywordIntent('ok'), null);
+});
+
+test('appointment clarification gives a concrete next step and accepts weekday dates', () => {
+  assert.match(bot._test.appointmentFlowGuidance('On which day'), /choose a day and preferred time/i);
+  assert.match(bot._test.appointmentFlowGuidance('What slots are available?'), /busy times/i);
+  const parsed = bot._test.parseReminderDueAt('Friday at 5pm', new Date('2026-12-20T00:00:00.000Z'));
+  assert.equal(parsed.toISOString(), '2026-12-25T11:30:00.000Z');
 });
 
 test('AI prompt matches the user language and keeps professional boundaries', () => {

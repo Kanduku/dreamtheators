@@ -24,6 +24,7 @@ const config = {
   appSecret: String(raw.APP_SECRET || '').trim(),
   graphVersion: String(raw.GRAPH_VERSION || 'v25.0').trim(),
   ownerPhone: normalizePhone(raw.OWNER_PHONE),
+  adminDashboardToken: String(raw.ADMIN_DASHBOARD_TOKEN || '').trim(),
   dataDir: String(raw.DATA_DIR || './data-store').trim(),
   mongoUri: raw.NODE_ENV === 'test' ? '' : String(raw.MONGODB_URI || '').trim(),
   mongoDatabase: 'dream_theaters_bot',

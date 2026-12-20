@@ -11,6 +11,7 @@ const followup = require('./followup');
 const memory = require('./memory');
 const knowledge = require('./knowledge');
 const records = require('./records');
+const availability = require('./availability');
 const mongo = require('./mongo');
 const { maskPhone } = require('../utils/format');
 const { logger } = require('../utils/logger');
@@ -322,6 +323,16 @@ function parseReminderDueAt(text, now = new Date()) {
     year = nextDay.getUTCFullYear();
     month = nextDay.getUTCMonth() + 1;
     day = nextDay.getUTCDate();
+  } else if (/\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(source)) {
+    const target = source.match(/\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/)[1];
+    const weekdays = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    const currentDay = weekdays.indexOf(localNow.weekday.toLowerCase().slice(0, 3));
+    const targetDay = weekdays.findIndex((weekday) => target.startsWith(weekday));
+    const delta = (targetDay - currentDay + 7) % 7;
+    const targetDate = new Date(Date.UTC(year, month - 1, day + delta));
+    year = targetDate.getUTCFullYear();
+    month = targetDate.getUTCMonth() + 1;
+    day = targetDate.getUTCDate();
   } else if (!/\btoday\b/.test(source)) {
     return null;
   }
@@ -526,6 +537,10 @@ async function notifyBookingStatus(booking, status) {
   const localized = await ai.localizeText(text, source);
   await reliableText(booking.phone, localized);
   await logConversationSafely(booking.phone, 'assistant', localized);
+}
+
+function resumeAutomatedReplies(phone) {
+  localHandoffs.delete(String(phone));
 }
 
 async function handleRecordRequest(to, text) {
@@ -1080,9 +1095,9 @@ async function handleOwnerCommand(to, text) {
   if (cmd === '/resume') {
     const phone = normalizePhone(arg);
     if (!phone) return reliableText(to, 'Usage: /resume <phone number>');
-    localHandoffs.delete(phone);
     try {
       await records.clearHandoff(phone);
+      resumeAutomatedReplies(phone);
       return reliableText(to, `Automated replies resumed for ${maskPhone(phone)}.`);
     } catch (err) {
       logger.warn({ err: err.name, code: err.code }, 'handoff.resume_failed');
@@ -1419,13 +1434,13 @@ async function startAppointmentFlow(to, initialRequest) {
 function appointmentFlowGuidance(text) {
   const t = nlu.normalizeText(text).toLowerCase();
   if (/\b(what|which|any|are there|do you have)\b.*\b(slot(?:s|\s+s)?|availability|available|openings?)\b/.test(t)) {
-    return 'I can’t see live appointment slots. The owner confirms availability. Which day and time would you prefer? For example, tomorrow at 5pm.';
+    return 'I can’t see live appointment slots, but I can check the owner’s busy times. I don’t have confirmed open slots; tell me a day and preferred time, and the owner confirms availability.';
   }
   if (/^(?:date|day|which day|on which day|what day|what date)[?.! ]*$/.test(t)) {
-    return 'Please choose a day and preferred time; I can’t see open slots or choose one for you. For example, tomorrow at 5pm. The owner will confirm availability.';
+    return 'Please choose a day and preferred time. Pick any future date—for example, tomorrow at 5pm. I’ll check busy times; the owner confirms availability.';
   }
   if (/^(?:i don.t understand(?: that)?|what do you mean)[?.! ]*$/.test(t)) {
-    return 'I’m asking which day and time works for you. For example, tomorrow at 5pm. I can’t see open slots; the owner will confirm availability.';
+    return 'I’m asking which day and time works for you. For example, tomorrow at 5pm. I’ll check the owner’s busy times, and the owner confirms availability.';
   }
   return null;
 }
@@ -1588,6 +1603,11 @@ async function continueMessageFlow(to, s, input) {
       }
       const dueAt = parseReminderDueAt(dateTimeText);
       if (!dueAt) return safeSend(to, 'I could not confirm that as a future date and time. Please send a future day and time, such as tomorrow at 5pm.');
+      const busy = await availability.checkBusyTime(dueAt);
+      if (busy) {
+        const until = busy.end ? ` until ${availability.formatLocalTime(busy.end)}` : '';
+        return safeSend(to, `The owner is in ${busy.label}${until} on that day. What time after that would work for you? The owner will confirm the appointment.`);
+      }
       d.preferredDateTime = extractAppointmentDateTime(dateTimeText);
       delete d.dateHint;
       d.service = d.service || serviceFromRequest(d.initialRequest);
@@ -1778,10 +1798,10 @@ function setRateLimitEnabled(v) { rateLimitEnabled = Boolean(v); rate.clear(); }
 function clearRateLimits() { rate.clear(); }
 
 module.exports = {
-  handleMessage, parseInput, keywordIntent,
+  handleMessage, parseInput, keywordIntent, notifyBookingStatus, resumeAutomatedReplies,
   _test: {
     rateLimit, summary, lastMessages, setRateLimitEnabled, clearRateLimits,
     clearLocalState: () => { localHandoffs.clear(); currentUserText.clear(); },
-    containsDateTime, serviceFromRequest,
+    containsDateTime, serviceFromRequest, parseReminderDueAt, appointmentFlowGuidance,
   },
 };

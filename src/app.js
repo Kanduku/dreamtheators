@@ -3,6 +3,9 @@ const config = require('./config');
 const db = require('./services/db');
 const metrics = require('./services/metrics');
 const webhook = require('./routes/webhook');
+const admin = require('./routes/admin');
+const path = require('path');
+const fs = require('fs');
 const { logger } = require('./utils/logger');
 
 let helmet = null;
@@ -12,6 +15,8 @@ try { pinoHttp = require('pino-http'); } catch { /* optional */ }
 
 function createApp() {
   const app = express();
+  const frontendBuild = path.resolve(__dirname, '../../frontend/build');
+  const hasFrontendBuild = fs.existsSync(frontendBuild);
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   if (helmet) app.use(helmet());
@@ -25,7 +30,10 @@ function createApp() {
   // keep the raw body: required to verify Meta's signature
   app.use(express.json({ limit: '256kb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
-  app.get('/', (_req, res) => res.send('Personal WhatsApp bot is running.'));
+  app.get('/', (_req, res) => {
+    if (hasFrontendBuild) return res.sendFile(path.join(frontendBuild, 'index.html'));
+    return res.send('Personal WhatsApp bot is running.');
+  });
   app.get('/health', (_req, res) => {
     const detailed = !config.isProduction;
     const body = { status: 'ok', uptime: Math.round(process.uptime()), version: config.version };
@@ -46,7 +54,15 @@ function createApp() {
     }
     return res.json(body);
   });
+  app.use('/api/admin', admin);
   app.use('/webhook', webhook);
+  if (hasFrontendBuild) {
+    app.use(express.static(frontendBuild));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/webhook')) return next();
+      return res.sendFile(path.join(frontendBuild, 'index.html'));
+    });
+  }
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {

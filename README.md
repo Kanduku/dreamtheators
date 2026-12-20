@@ -43,6 +43,24 @@ npm test                  # unit tests
 npm run check             # syntax + secret scan + tests
 ```
 
+### Owner dashboard
+
+The React owner dashboard lives in the sibling `frontend/` directory. Set a long, random `ADMIN_DASHBOARD_TOKEN` in the backend `.env` and configure the same secret in your production environment. Dashboard APIs require that key as a bearer token, MongoDB, and HTTPS in production; the UI keeps it only in the current browser tab. Do not put the key in frontend environment variables or source control.
+
+Run the backend and frontend in separate terminals:
+
+```bash
+# Terminal 1, from this backend directory
+npm start
+
+# Terminal 2, from the frontend directory
+npm start
+```
+
+The frontend runs at `http://localhost:3001` and proxies `/api/admin` to the backend at `http://localhost:3000`. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
+
+The dashboard stores weekly busy periods and date exceptions in MongoDB, checks those periods before collecting appointment requests, and lets the owner review/confirm requests or resume conversations paused for human handoff. Unblocked times are not treated as confirmed availability.
+
 Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 
 ## 2. Meta / WhatsApp setup
@@ -55,16 +73,16 @@ Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 
 ## 3. Deploy
 
-**Render (free):** push this folder to GitHub → New → Web Service (or Blueprint, it reads `render.yaml`) → set the env vars → deploy.
+**Render (free):** deploy the backend with the sibling `frontend/` directory included in the repository → New → Web Service (or Blueprint, it reads `render.yaml`) → set the env vars → deploy. The build command installs/builds the React dashboard and the backend serves it from `/`.
 
 Required for WhatsApp: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`.
 Required for AI-generated replies: `GEMINI_API_KEY`.
-Required in production: `MONGODB_URI` (the MongoDB Atlas connection URI). The app creates/uses the fixed `dream_theaters_bot` database and its `webhook_events`, `dedupe_keys`, `messages`, `sessions`, `conversation_memory`, `rag_index`, `outbound_messages`, `followups`, `unanswered_questions`, `reply_feedback`, and `approved_knowledge` collections. Configure the URI in Render's environment settings; do not commit credentials.
+Required in production: `MONGODB_URI` (the MongoDB Atlas connection URI) and `ADMIN_DASHBOARD_TOKEN` (a long random secret for owner-only dashboard access). The app creates/uses the fixed `dream_theaters_bot` database and its `webhook_events`, `dedupe_keys`, `messages`, `sessions`, `conversation_memory`, `rag_index`, `outbound_messages`, `followups`, `unanswered_questions`, `reply_feedback`, `approved_knowledge`, and owner dashboard collections. Configure secrets in Render's environment settings; do not commit credentials.
 The app's supported `.env` settings are listed in `.env.example`. Render's `PORT` and `NODE_ENV` are platform/runtime settings; configure secrets in the Render dashboard, not in the committed repository.
 
 Render should keep these existing variables:
 
-- Secrets: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`, `GEMINI_API_KEY`, `MONGODB_URI`
+- Secrets: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`, `GEMINI_API_KEY`, `MONGODB_URI`, `ADMIN_DASHBOARD_TOKEN`
 - Non-secret settings: `GRAPH_VERSION=v25.0`, `GEMINI_MODEL=gemini-3.5-flash`, `AI_ENABLED=true`, `AI_TIMEOUT_MS=15000`
 - Optional: `OWNER_PHONE`
 

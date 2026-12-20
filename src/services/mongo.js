@@ -6,6 +6,7 @@ const COLLECTIONS = new Set([
   'unanswered_questions', 'approved_knowledge', 'reply_feedback',
   'sender_locks', 'webhook_sequences', 'saved_items', 'user_preferences',
   'conversation_messages', 'orders', 'bookings', 'human_handoffs', 'admin_expenses', 'admin_reminders',
+  'owner_schedule',
 ]);
 let client = null;
 let database = null;
