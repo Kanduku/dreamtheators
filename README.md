@@ -6,6 +6,8 @@ Node.js + Express WhatsApp Cloud API chatbot for a personal WhatsApp number. Whe
 - share your **Projects / work** and links
 - share your **Contact** details and socials
 - collect a **"Leave a message"** note (name + contact + message) and notify you on WhatsApp
+- collect an appointment request and preferred time, then ask the owner to confirm it (the bot does not book or confirm appointments)
+- route About, Projects, Contact, and Help menu selections to their matching response; sample project placeholders are not shown to users
 
 Profile details are loaded from `bot.config.json`; approved FAQ answers are in `src/data/faq.js`. Additional approved reference material can be added as Markdown or text files in `knowledge/`.
 

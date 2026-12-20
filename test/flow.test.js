@@ -85,12 +85,24 @@ test('menu intent sends a list and marks read', async () => {
   assert.match(list.opts.body, /Personal Assistant/i);
 });
 
-test('about/projects/contact are answered conversationally', async () => {
-  ai.generateReply = async (text) => 'Thank you for your message. Here is the information you requested: ' + text;
-  await bot.handleMessage(msg(USER, 'about'));
-  const reply = calls.find((c) => c.type === 'text' && c.to === USER);
-  assert.ok(reply);
-  assert.match(reply.body, /information you requested/i);
+test('menu selections return their matching content without exposing profile placeholders', async () => {
+  await bot.handleMessage(interactive(USER, 'about', 'About'));
+  const about = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.ok(about);
+  assert.match(about.body, /ABOUT/);
+  assert.doesNotMatch(about.body, /Your Name|Usually replies within a few hours/i);
+
+  await bot.handleMessage(interactive(USER, 'projects', 'Projects'));
+  const projects = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.ok(projects);
+  assert.match(projects.body, /verified project details/i);
+  assert.doesNotMatch(projects.body, /Project One|Short description/i);
+
+  await bot.handleMessage(interactive(USER, 'contact', 'Contact'));
+  const contact = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.ok(contact);
+  assert.match(contact.body, /CONTACT/);
+  assert.doesNotMatch(contact.body, /undefined|null/);
 });
 
 test('leave-a-message flow saves submission and notifies owner', async () => {
@@ -191,8 +203,8 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
 
 test('greetings, capability questions, and name questions get distinct direct replies without AI', async () => {
   const inputs = [
-    { text: 'Hi', id: 'wamid.direct1', pattern: /Hi! How can I help you today/i },
-    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /share information.*work and projects/i },
+    { text: 'Hi', id: 'wamid.direct1', pattern: /Hi! How can I help\?/i },
+    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /answer questions about the owner's profile and projects/i },
     { text: 'Name', id: 'wamid.direct3', pattern: /help on behalf of the owner/i },
   ];
 
@@ -206,6 +218,44 @@ test('greetings, capability questions, and name questions get distinct direct re
 
   const replies = calls.filter((c) => c.type === 'text' && c.to === USER).map((c) => c.body);
   assert.equal(new Set(replies).size, inputs.length);
+});
+
+test('work and follow-up questions use profile facts instead of the generic fallback', async () => {
+  await bot.handleMessage(msg(USER, 'What do you do?', 'wamid.work1'));
+  const workReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.ok(workReply);
+  assert.match(workReply.body, /developer and creator/i);
+  assert.doesNotMatch(workReply.body, /I can share information about the owner's work and projects/i);
+
+  await bot.handleMessage(msg(USER, 'What more?', 'wamid.work2'));
+  const followupReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.ok(followupReply);
+  assert.match(followupReply.body, /verified project details/i);
+  assert.doesNotMatch(followupReply.body, /not able to answer that confidently/i);
+});
+
+test('appointment requests are collected and sent to the owner for confirmation', async () => {
+  await bot.handleMessage(msg(USER, 'Can you please book appointment?', 'wamid.appt1'));
+  const opening = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(opening.body, /can’t book or confirm an appointment directly/i);
+  assert.match(opening.body, /owner will confirm availability/i);
+
+  await bot.handleMessage(msg(USER, 'Alex', 'wamid.appt2'));
+  await bot.handleMessage(msg(USER, 'skip', 'wamid.appt3'));
+  const datePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(datePrompt.body, /What date and time would you prefer/i);
+
+  await bot.handleMessage(msg(USER, 'Tomorrow at 3 PM', 'wamid.appt4'));
+  const confirmation = calls.filter((call) => call.type === 'buttons' && call.to === USER).pop();
+  assert.match(confirmation.body, /Appointment request/);
+  assert.match(confirmation.body, /Tomorrow at 3 PM/);
+  assert.match(confirmation.body, /owner must confirm availability/i);
+
+  await bot.handleMessage(interactive(USER, 'confirm', 'Send message', 'wamid.appt5'));
+  const ownerAlert = calls.find((call) => call.type === 'text' && call.to === config.ownerPhone && /Appointment request/.test(call.body));
+  assert.ok(ownerAlert);
+  assert.match(ownerAlert.body, /Preferred date and time: Tomorrow at 3 PM/);
+  assert.match(ownerAlert.body, /owner must confirm availability/i);
 });
 
 test('phone request does not expose unconfigured profile placeholders', async () => {

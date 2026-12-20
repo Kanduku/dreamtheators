@@ -5,6 +5,8 @@ const fs = require('fs');
 const path = require('path');
 
 const LINE = '━━━━━━━━━━━━━━━━━━';
+const isPlaceholder = (value) => !value || /your name|your@email|your-website|yourname|example\.com|x{3,}|project one|project two|short description|usually replies within a few hours/i.test(String(value));
+const displayValue = (value) => isPlaceholder(value) ? '' : String(value).trim();
 
 function loadJsonConfig() {
   const configPath = path.resolve(__dirname, '../../bot.config.json');
@@ -23,7 +25,9 @@ const pick = (cfgValue, fallback) => cfgValue ?? fallback;
 const ownerName = pick(CFG.ownerName, 'Nagendra Kumar');
 const cfgSocials = Array.isArray(CFG.socials) ? CFG.socials.filter((s) => s && s.label && s.value) : [];
 const cfgProjects = Array.isArray(CFG.projects)
-  ? CFG.projects.map((p) => (p && p.name ? { name: String(p.name), desc: String(p.desc || ''), link: String(p.link || '') } : null)).filter(Boolean)
+  ? CFG.projects
+    .map((p) => (p && p.name ? { name: String(p.name), desc: String(p.desc || ''), link: String(p.link || '') } : null))
+    .filter((p) => p && !/(project one|project two|short description|example\.com)/i.test(`${p.name} ${p.desc} ${p.link}`))
   : [];
 
 const PROFILE = {
@@ -45,10 +49,7 @@ const PROFILE = {
     { label: 'LinkedIn', value: 'https://linkedin.com/in/nagendra-kandukuru/' },
     { label: 'Instagram', value: 'https://instagram.com/nagendra_kandukuru' },
   ],
-  projects: cfgProjects.length ? cfgProjects : [
-    { name: 'Project One', desc: 'Short description of what it does.', link: 'https://kmctechsolutions.in/' },
-   
-  ],
+  projects: cfgProjects,
 };
 
 const fmtList = (items) => items.map((item) => `• ${item}`).join('\n');
@@ -61,16 +62,38 @@ ${PROFILE.intro}
 
 Please choose an option below 👇`,
 
-  about: () => `👤 *ABOUT*\n${LINE}\n*${PROFILE.ownerName}*\n${PROFILE.role}\n📍 ${PROFILE.location}\n\n${PROFILE.about}\n\n🕒 *Availability:* ${PROFILE.availability}`,
+  about: () => {
+    const details = [
+      displayValue(PROFILE.ownerName) ? `*${PROFILE.ownerName}*` : '',
+      displayValue(PROFILE.role),
+      displayValue(PROFILE.location) ? `📍 ${PROFILE.location}` : '',
+      displayValue(PROFILE.about),
+      displayValue(PROFILE.availability) ? `🕒 *Availability:* ${PROFILE.availability}` : '',
+    ].filter(Boolean);
+    const body = details.length
+      ? details.join('\n')
+      : 'I don’t have verified profile details to share yet. I can pass a question to the owner.';
+    return `👤 *ABOUT*\n${LINE}\n${body}`;
+  },
 
   projects: () => {
+    if (!PROFILE.projects.length) {
+      return `🚀 *PROJECTS / WORK*\n${LINE}\nI don’t have verified project details to share yet. I can pass a question about the owner’s work along. Type *message* to leave a note.`;
+    }
     const lines = PROFILE.projects.map((p, i) => `*${i + 1}. ${p.name}*\n${p.desc}\n🔗 ${p.link}`);
     return `🚀 *PROJECTS / WORK*\n${LINE}\n${lines.join('\n\n')}\n${LINE}\nWant to collaborate? Type *message* to leave a note.`;
   },
 
   contact: () => {
-    const socials = PROFILE.socials.map((s) => `• ${s.label}: ${s.value}`).join('\n');
-    return `📇 *CONTACT*\n${LINE}\n📧 Email: ${PROFILE.contact.email}\n📞 Phone: ${PROFILE.contact.phone}\n🌐 Website: ${PROFILE.contact.website}\n\n*Socials*\n${socials}\n${LINE}\nType *message* if you'd like to leave a direct message.`;
+    const details = [
+      displayValue(PROFILE.contact.email) ? `📧 Email: ${PROFILE.contact.email}` : '',
+      displayValue(PROFILE.contact.phone) ? `📞 Phone number: ${PROFILE.contact.phone}` : '',
+      displayValue(PROFILE.contact.website) ? `🌐 Website: ${PROFILE.contact.website}` : '',
+    ].filter(Boolean);
+    const socials = PROFILE.socials.filter((social) => displayValue(social.value)).map((social) => `• ${social.label}: ${social.value}`);
+    const body = [...details, ...(socials.length ? ['', '*Socials*', ...socials] : [])];
+    if (!body.length) body.push('I don’t have verified contact details to share yet.');
+    return `📇 *CONTACT*\n${LINE}\n${body.join('\n')}\n${LINE}\nType *message* if you'd like me to pass a note along.`;
   },
 
   help: () => `🤖 *HOW I CAN HELP*\n${LINE}\n${fmtList([

@@ -7,6 +7,8 @@ const nlu = require('../src/services/nlu');
 test('NLU classifies conversation actions and open-ended questions', () => {
   assert.equal(nlu.analyze('  HELLO! ').intent, 'greeting');
   assert.equal(nlu.analyze('Please leave a message for the owner').intent, 'message_request');
+  assert.equal(nlu.analyze('Can you please book appointment?').intent, 'appointment_request');
+  assert.equal(nlu.analyze('What do you do?').intent, 'question');
   assert.equal(nlu.analyze('How much does a website cost?').intent, 'pricing');
   assert.equal(nlu.analyze('What is DDoS?').intent, 'question');
   assert.equal(nlu.analyze('random words').intent, 'other');

@@ -88,6 +88,7 @@ function keywordIntent(t, analysis = nlu.analyze(t)) {
     projects: 'projects',
     contact: 'contact',
     message_request: 'message',
+    appointment_request: 'appointment',
   };
   return actionIntents[analysis.intent] || null;
 }
@@ -221,7 +222,7 @@ async function handleUrgentHandoff(to, text) {
 
 function profileValue(value) {
   const text = String(value || '').trim();
-  return text && !/(your name|your@email|your-website|yourname|example\.com|x{3,}|project one|project two|short description)/i.test(text)
+  return text && !/(your name|your@email|your-website|yourname|example\.com|x{3,}|project one|project two|short description|usually replies within a few hours)/i.test(text)
     ? text
     : '';
 }
@@ -234,13 +235,37 @@ function faqDirectReply(text) {
   const t = String(text || '').toLowerCase().trim();
   if (!t) return null;
   if (/^(hi|hello|hey|good morning|good afternoon|good evening)( there)?[!. ]*$/.test(t)) {
-    return "Hi! How can I help you today? I can share information about the owner's work and projects, provide contact details, or pass along a message.";
+    return "Hi! How can I help? You can ask about the owner's work, projects, or contact details.";
   }
   if (/^(name|your name|what('s| is) your name|who are you|who is this)[?!. ]*$/.test(t)) {
     return `I’m here to help on behalf of ${ownerLabel()}. You can ask about their work, projects, or contact details, or I can pass a message along.`;
   }
-  if (/\b(what can you do|what do you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/.test(t)) {
-    return "I can share information about the owner's work and projects, provide contact details, or pass a message directly to them. What would you like help with?";
+  if (/^(what more|what else|tell me more|more details|more information|anything else)[?.! ]*$/.test(t)) {
+    const role = profileValue(C.PROFILE.role).replace(/\s*\/\s*/g, ' and ');
+    const projects = C.PROFILE.projects
+      .filter((project) => !/(project one|project two|short description|example\.com)/i.test(`${project.name} ${project.desc} ${project.link}`))
+      .map((project) => project.name);
+    if (projects.length) return `I can tell you more about ${projects.join(', ')}. Which project interests you?`;
+    if (role) return `The owner works as a ${role.toLowerCase()}. I don’t have more verified project details to share, but I can provide contact information or pass a question along. Which would help?`;
+    return `I can share verified details about the owner's work or contact information, or pass a question along. What would you like to know more about?`;
+  }
+  if (/\b(what do you do for me|what can you do(?: for me)?|how can you help|what can you help me with)\b/.test(t)) {
+    return "I can answer questions about the owner's profile and projects, share verified contact details, and pass a message or appointment request to them. What would you like help with?";
+  }
+  if (/\b(what do you do|what do you do for work|what kind of work do you do|what is your work|what services do you offer)\b/.test(t)) {
+    const role = profileValue(C.PROFILE.role).replace(/\s*\/\s*/g, ' and ');
+    const about = profileValue(C.PROFILE.about);
+    const projects = C.PROFILE.projects
+      .filter((project) => !/(project one|project two|short description|example\.com)/i.test(`${project.name} ${project.desc} ${project.link}`))
+      .map((project) => project.name);
+    const details = [];
+    if (role) details.push(`I’m a ${role.toLowerCase()}.`);
+    if (about) details.push(about);
+    if (projects.length) details.push(`My projects include ${projects.join(', ')}.`);
+    if (!details.length) {
+      return `I don’t have enough verified information about the owner's work to answer accurately yet. I can share contact details or pass your question along.`;
+    }
+    return `${details.join(' ')} I can share more about a specific project or help with an inquiry. What would you like to know?`;
   }
   if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
   if (/\b(phone|mobile|contact number)\b/.test(t) && t.length < 70) {
@@ -261,7 +286,10 @@ function faqDirectReply(text) {
     return `Here are the contact details I have for ${ownerLabel()}:\n${details.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\nType "message" if you would like me to pass a note along.`;
   }
   if (/\b(hours|availability|available|when.*(reply|respond|available))\b/.test(t) && t.length < 80) {
-    return `${C.PROFILE.availability}. If you would like, I can take a message and have it passed along.`;
+    const availability = profileValue(C.PROFILE.availability);
+    return availability
+      ? `${availability}. If you would like, I can take a message and have it passed along.`
+      : `I don’t have confirmed availability details. I can take a message and have it passed along to the owner.`;
   }
   return null;
 }
@@ -540,10 +568,27 @@ Message ID: ${msg.id || '-'}
         await sendMenu(to);
         await followup.cancel(to);
         break;
+      case 'appointment':
+        await startAppointmentFlow(to, input.text);
+        outcome = 'appointment_request_start';
+        await followup.cancel(to);
+        break;
       case 'message':
         await startMessageFlow(to);
         outcome = 'message_flow_start';
         await followup.cancel(to);
+        break;
+      case 'about':
+        await safeSend(to, C.text.about());
+        break;
+      case 'projects':
+        await safeSend(to, C.text.projects());
+        break;
+      case 'contact':
+        await safeSend(to, C.text.contact());
+        break;
+      case 'help':
+        await safeSend(to, C.text.help());
         break;
       default: {
         const options = { away: !isWithinBusinessHours(), sentiment: understanding.sentiment, nlu: understanding };
@@ -582,6 +627,15 @@ async function startMessageFlow(to) {
   await safeSend(to, "Certainly. I can pass your message along. May I have your name, please?\n_(Type cancel at any time to stop.)_");
 }
 
+async function startAppointmentFlow(to, initialRequest) {
+  await sessions.set(to, {
+    step: 'name',
+    data: { requestType: 'Appointment request', initialRequest: String(initialRequest || '').trim() },
+    ts: Date.now(),
+  });
+  await safeSend(to, "I can’t book or confirm an appointment directly, but I can send a request to the owner. The owner will confirm availability. May I have your name?");
+}
+
 async function continueMessageFlow(to, s, input) {
   const text = input.text;
   const t = text.toLowerCase();
@@ -601,6 +655,11 @@ async function continueMessageFlow(to, s, input) {
         return safeSend(to, `Please keep contact details under ${MAX_CONTACT_LEN} characters, or type skip.`);
       }
       d.contact = (t === 'skip' || !text) ? '' : text;
+      if (d.requestType === 'Appointment request') {
+        s.step = 'appointment_details';
+        await sessions.set(to, s);
+        return safeSend(to, 'What date and time would you prefer? Type *skip* if you already included that in your request.');
+      }
       s.step = 'message';
       await sessions.set(to, s);
       return safeSend(to, 'Thank you. Please share the message you would like me to pass along.');
@@ -613,6 +672,16 @@ async function continueMessageFlow(to, s, input) {
       s.step = 'confirm';
       await sessions.set(to, s);
       return followUpButtonsOrConfirm(to, summary(d) + '\n\nGood to send?');
+
+    case 'appointment_details':
+      if (t !== 'skip' && text.length > MAX_MESSAGE_LEN) {
+        return safeSend(to, `Please keep the preferred date and time under ${MAX_MESSAGE_LEN} characters, or type skip.`);
+      }
+      d.message = d.initialRequest;
+      if (t !== 'skip' && text) d.message += `\nPreferred date and time: ${text}`;
+      s.step = 'confirm';
+      await sessions.set(to, s);
+      return followUpButtonsOrConfirm(to, `${summary(d)}\n\nThe owner must confirm availability. Would you like me to send this request?`);
 
     case 'confirm':
       if (input.id === 'confirm' || /^(yes|y|confirm|ok|okay|send)$/i.test(text)) return finalise(to, s);
@@ -638,7 +707,8 @@ async function followUpButtonsOrConfirm(to, body) {
 
 function summary(d) {
   const contactLine = d.contact ? `\n📇 Contact: ${d.contact}` : '';
-  return `📋 *MESSAGE PREVIEW*\n${C.LINE}\n👤 ${d.name}${contactLine}\n💬 ${d.message}\n${C.LINE}`;
+  const requestLine = d.requestType ? `📌 ${d.requestType} — owner must confirm availability\n` : '';
+  return `📋 *MESSAGE PREVIEW*\n${C.LINE}\n${requestLine}👤 ${d.name}${contactLine}\n💬 ${d.message}\n${C.LINE}`;
 }
 
 async function finalise(to, s) {
