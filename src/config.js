@@ -27,7 +27,7 @@ const config = {
   dataDir: String(raw.DATA_DIR || './data-store').trim(),
 
   geminiApiKey: String(raw.GEMINI_API_KEY || '').trim(),
-  geminiModel: 'gemini-3.5-flash',
+  geminiModel: 'gemini-3.8-flash',
   aiTimeoutMs: 15000,
   aiEnabled: true,
   aiTemperature: 0.2,

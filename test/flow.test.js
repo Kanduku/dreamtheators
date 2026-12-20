@@ -161,8 +161,28 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
   await bot.handleMessage(msg(USER, 'quartz pricing schedule?', 'wamid.u1'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply, 'expected a text reply');
-  assert.match(reply.body, /assist with questions|share a bit more detail/i);
+  assert.match(reply.body, /not able to answer that confidently/i);
+  assert.match(reply.body, /pass a message/i);
   assert.doesNotMatch(reply.body, /type menu/i);
+});
+
+test('greetings, capability questions, and name questions get distinct direct replies without AI', async () => {
+  const inputs = [
+    { text: 'Hi', id: 'wamid.direct1', pattern: /Hi! How can I help you today/i },
+    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /share information.*work and projects/i },
+    { text: 'Name', id: 'wamid.direct3', pattern: /help on behalf of the owner/i },
+  ];
+
+  for (const input of inputs) {
+    await bot.handleMessage(msg(USER, input.text, input.id));
+    const reply = calls.filter((c) => c.type === 'text' && c.to === USER).pop();
+    assert.ok(reply, `expected a reply to "${input.text}"`);
+    assert.match(reply.body, input.pattern);
+    assert.doesNotMatch(reply.body, /not able to answer that confidently/i);
+  }
+
+  const replies = calls.filter((c) => c.type === 'text' && c.to === USER).map((c) => c.body);
+  assert.equal(new Set(replies).size, inputs.length);
 });
 
 test('unknown free-form message uses AI reply when available', async () => {
@@ -178,7 +198,7 @@ test('AI failure falls back to a human reply', async () => {
   await bot.handleMessage(msg(USER, 'random question here', 'wamid.ai2'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
-  assert.match(reply.body, /assist with questions|share a bit more detail/i);
+  assert.match(reply.body, /not able to answer that confidently/i);
 });
 
 test('smalltalk is handled conversationally', async () => {

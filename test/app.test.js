@@ -95,6 +95,8 @@ test('keyword intents map to personal bot actions', () => {
 });
 
 test('AI prompt asks for professional English conversation', () => {
+  assert.equal(config.geminiModel, ai._test.DEFAULT_MODEL);
+  assert.equal(ai._test.DEFAULT_MODEL, 'gemini-3.8-flash');
   const prompt = ai._test.systemPrompt();
   assert.match(prompt, /representing the owner of this WhatsApp number/i);
   assert.match(prompt, /reply only in standard English/i);

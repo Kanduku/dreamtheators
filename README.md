@@ -80,7 +80,7 @@ This is the profile configuration file; `.env` is reserved for the nine settings
 The bot replies in a **warm, clear, professional voice**. Only real actions stay deterministic: the `menu` button/list, the "leave a message" flow, owner commands, and cancel. Other free-form messages are answered conversationally by **Google Gemini only**.
 
 What it does:
-- Uses the fixed `gemini-3.5-flash` model consistently (no environment-based model selection or multi-model fanout).
+- Uses the stable `gemini-3.8-flash` model consistently (no environment-based model selection or multi-model fanout).
 - Low-temperature, grounded replies + approved FAQ/profile facts from `bot.config.json` and `src/data/faq.js`.
 - Structured model output (JSON with `reply` + internal flags) validated in code; actions (message save, confirmations, notifications) remain code-controlled.
 - English-only replies are enforced across text and interactive WhatsApp messages. If a message contains detected non-English text, the bot attempts to rewrite it in English; if that fails, it sends a fixed English fallback.

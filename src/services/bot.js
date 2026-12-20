@@ -237,14 +237,23 @@ async function handleUrgentHandoff(to, text) {
 function faqDirectReply(text) {
   const t = String(text || '').toLowerCase().trim();
   if (!t) return null;
-  if (/(privacy|delete my data|delete my info)/.test(t)) return null; // handled elsewhere
-  if (/(what('s| is) your name|who are you|who is this)/.test(t)) {
-    return `I assist on behalf of ${C.PROFILE.ownerName}. ${C.PROFILE.about} If you need help with something specific, please let me know.`;
+  if (/^(hi|hello|hey|good morning|good afternoon|good evening)( there)?[!. ]*$/.test(t)) {
+    return "Hi! How can I help you today? I can share information about the owner's work and projects, provide contact details, or pass along a message.";
   }
-  if (/(contact|email|website|phone|reach you|social)/.test(t) && t.length < 70) {
+  if (/^(name|your name|what('s| is) your name|who are you|who is this)[?!. ]*$/.test(t)) {
+    const ownerName = /^(your name|not provided)$/i.test(String(C.PROFILE.ownerName || '').trim())
+      ? 'the owner'
+      : C.PROFILE.ownerName;
+    return `I’m here to help on behalf of ${ownerName}. You can ask about their work, projects, or contact details, or I can pass a message along.`;
+  }
+  if (/\b(what can you do|what do you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/.test(t)) {
+    return "I can share information about the owner's work and projects, provide contact details, or pass a message directly to them. What would you like help with?";
+  }
+  if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
+  if (/\b(contact|email|website|phone|reach you|social)\b/.test(t) && t.length < 70) {
     return `You can reach ${C.PROFILE.ownerName} by email at ${C.PROFILE.contact.email} or via ${C.PROFILE.contact.website}. If you would like, type "message" and I can pass a note along.`;
   }
-  if (/(hours|availability|available|when.*(reply|respond|available))/.test(t) && t.length < 80) {
+  if (/\b(hours|availability|available|when.*(reply|respond|available))\b/.test(t) && t.length < 80) {
     return `${C.PROFILE.availability}. If you would like, I can take a message and have it passed along.`;
   }
   return null;
@@ -276,8 +285,8 @@ async function handleFreeform(to, text, options = {}) {
     logger.warn({ from: maskPhone(to), aiEnabled: config.aiEnabled, hasGeminiKey: Boolean(config.geminiApiKey), model: config.geminiModel }, 'ai.reply_unavailable_fallback');
   }
 
-  // Safe fallback when AI is unavailable/misconfigured. Keep it helpful and English-only.
-  const fallback = `I can assist with questions about ${C.PROFILE.ownerName}, available services/projects, contact details, or taking a message for the owner. Could you please share a bit more detail so I can help?`;
+  // Keep the fallback useful without claiming an answer when Gemini is unavailable.
+  const fallback = "I’m not able to answer that confidently right now. I can still share information about the owner's work, projects, and contact details, or pass a message to them. What would you prefer?";
   await safeSend(to, fallback);
   return 'human_fallback';
 }
