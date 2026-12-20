@@ -1,52 +1,75 @@
 const config = require('../config');
 const metrics = require('./metrics');
+const db = require('./db');
 
 const MAX_ATTEMPTS = 3;
-const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 
 const url = () => `https://graph.facebook.com/${config.graphVersion}/${config.phoneNumberId}/messages`;
 const mediaUrl = (id) => `https://graph.facebook.com/${config.graphVersion}/${id}`;
 const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
 
-async function callApi(payload, attempt = 1) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function shouldRetryNetworkError(err) {
+  // Timeouts/network errors are ambiguous for non-idempotent sends: the server may
+  // have accepted the message before the response was lost. Do not auto-retry.
+  const msg = String(err?.message || '').toLowerCase();
+  if (msg.includes('timeout') || msg.includes('aborted') || msg.includes('fetch failed') || msg.includes('network')) return false;
+  return false;
+}
+
+async function callApi(payload, options = {}) {
+  const { retryNetwork = false, kind = 'send' } = options;
   if (!config.phoneNumberId || !config.whatsappToken) {
     metrics.inc('apiFailures');
     console.error('[whatsapp] WHATSAPP_TOKEN or PHONE_NUMBER_ID is not configured');
     return { ok: false, error: 'not_configured' };
   }
 
-  try {
-    const response = await fetch(url(), {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${config.whatsappToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messaging_product: 'whatsapp', ...payload }),
-      signal: AbortSignal.timeout(15000),
-    });
-    const data = await response.json().catch(() => ({}));
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(url(), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.whatsappToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messaging_product: 'whatsapp', ...payload }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = await response.json().catch(() => ({}));
 
-    if (!response.ok) {
-      const detail = data.error?.code ? ` (code ${data.error.code}: ${data.error.message})` : '';
-      if (RETRYABLE.has(response.status) && attempt < MAX_ATTEMPTS) {
-        console.warn(`[whatsapp] ${response.status}${detail} - retry ${attempt}/${MAX_ATTEMPTS - 1}`);
-        await new Promise((resolve) => setTimeout(resolve, 300 * 2 ** (attempt - 1)));
-        return callApi(payload, attempt + 1);
+      if (!response.ok) {
+        const detail = data.error?.code ? ` (code ${data.error.code}: ${data.error.message})` : '';
+        if (RETRYABLE_STATUS.has(response.status) && attempt < MAX_ATTEMPTS) {
+          console.warn(`[whatsapp] ${response.status}${detail} - retry ${attempt}/${MAX_ATTEMPTS - 1}`);
+          await sleep(300 * 2 ** (attempt - 1));
+          continue;
+        }
+        metrics.inc('apiFailures');
+        console.error('[whatsapp] API error', response.status, detail || JSON.stringify(data));
+        return { ok: false, status: response.status, data };
+      }
+
+      const waMessageId = data?.messages?.[0]?.id || null;
+      if (waMessageId) {
+        try { db.logOutbound({ to: payload.to, kind, waMessageId, status: 'accepted', response: data }); } catch {}
+      }
+      return { ok: true, data, waMessageId };
+    } catch (err) {
+      const canRetry = retryNetwork && shouldRetryNetworkError(err) && attempt < MAX_ATTEMPTS;
+      if (canRetry) {
+        console.warn(`[whatsapp] request failed: ${err.message} - retry ${attempt}/${MAX_ATTEMPTS - 1}`);
+        await sleep(300 * 2 ** (attempt - 1));
+        continue;
       }
       metrics.inc('apiFailures');
-      console.error('[whatsapp] API error', response.status, detail || JSON.stringify(data));
-      return { ok: false, status: response.status, data };
+      console.error('[whatsapp] request failed:', err.message);
+      return { ok: false, error: err.message, ambiguous: !retryNetwork };
     }
-
-    return { ok: true, data };
-  } catch (err) {
-    if (attempt < MAX_ATTEMPTS) {
-      console.warn(`[whatsapp] request failed: ${err.message} - retry ${attempt}/${MAX_ATTEMPTS - 1}`);
-      await new Promise((resolve) => setTimeout(resolve, 300 * 2 ** (attempt - 1)));
-      return callApi(payload, attempt + 1);
-    }
-    metrics.inc('apiFailures');
-    console.error('[whatsapp] request failed:', err.message);
-    return { ok: false, error: err.message };
   }
+  metrics.inc('apiFailures');
+  return { ok: false, error: 'exhausted' };
 }
 
 // WhatsApp text limit is 4096 chars; split on line breaks if needed.
@@ -69,9 +92,9 @@ function chunk(body, max = 3800) {
 async function text(to, body) {
   const results = [];
   for (const part of chunk(body)) {
-    results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }));
+    results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }, { retryNetwork: false, kind: 'text' }));
   }
-  return { ok: results.every((result) => result.ok), results };
+  return { ok: results.every((result) => result.ok), results, waMessageIds: results.map((r) => r.waMessageId).filter(Boolean) };
 }
 
 async function template(to, name = 'hello_world', languageCode = 'en_US') {
@@ -79,10 +102,10 @@ async function template(to, name = 'hello_world', languageCode = 'en_US') {
     to,
     type: 'template',
     template: { name, language: { code: languageCode } },
-  });
+  }, { retryNetwork: false, kind: 'template' });
 }
 
-const markRead = (messageId) => callApi({ status: 'read', message_id: messageId });
+const markRead = (messageId) => callApi({ status: 'read', message_id: messageId }, { retryNetwork: false, kind: 'read' });
 
 /** Download a WhatsApp media object. Returns a Buffer + mime type. */
 async function downloadMedia(mediaId) {
@@ -132,7 +155,7 @@ const buttons = (to, body, list) => callApi({
     body: { text: body },
     action: { buttons: list.map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title.slice(0, 20) } })) },
   },
-});
+}, { retryNetwork: false, kind: 'buttons' });
 
 /** List message, up to 10 rows. Row title max 24 chars. */
 const list = (to, { header, body, footer, button, title, rows }) => callApi({
@@ -155,6 +178,6 @@ const list = (to, { header, body, footer, button, title, rows }) => callApi({
       }],
     },
   },
-});
+}, { retryNetwork: false, kind: 'list' });
 
 module.exports = { text, template, buttons, list, markRead, callApi, downloadMedia };

@@ -1,9 +1,11 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('../config');
+const db = require('./db');
 
 const TTL = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUMMARY_CHARS = 1000;
+const NS = 'memory';
 
 let loadedFor = null;
 let entries = new Map();
@@ -15,6 +17,12 @@ function load() {
   if (loadedFor === config.dataDir) return;
   loadedFor = config.dataDir;
   entries = new Map();
+  if (db.getMode() === 'sqlite') {
+    for (const [phone, entry] of db.kvEntries(NS)) {
+      if (entry && Date.now() - (entry.ts || 0) <= TTL) entries.set(phone, entry);
+    }
+    return;
+  }
   try {
     const rows = JSON.parse(fs.readFileSync(file(), 'utf8'));
     if (!Array.isArray(rows)) return;
@@ -32,12 +40,14 @@ function prune() {
     if (Date.now() - (entry.ts || 0) > TTL) {
       entries.delete(phone);
       changed = true;
+      if (db.getMode() === 'sqlite') db.kvDelete(NS, phone);
     }
   }
-  if (changed) void persist();
+  if (changed && db.getMode() !== 'sqlite') void persist();
 }
 
 function persist() {
+  if (db.getMode() === 'sqlite') return Promise.resolve();
   writeQueue = writeQueue
     .then(async () => {
       await fs.promises.mkdir(config.dataDir, { recursive: true });
@@ -56,23 +66,27 @@ async function get(phone) {
   const entry = entries.get(phone);
   if (!entry) return '';
   entry.ts = Date.now();
-  await persist();
+  if (db.getMode() === 'sqlite') db.kvSet(NS, phone, entry, TTL);
+  else await persist();
   return String(entry.summary || '');
 }
 
 async function set(phone, summary) {
   load();
-  entries.set(phone, {
+  const entry = {
     summary: String(summary || '').replace(/\s+/g, ' ').trim().slice(0, MAX_SUMMARY_CHARS),
     ts: Date.now(),
-  });
-  await persist();
+  };
+  entries.set(phone, entry);
+  if (db.getMode() === 'sqlite') db.kvSet(NS, phone, entry, TTL);
+  else await persist();
 }
 
 async function remove(phone) {
   load();
   const removed = entries.delete(phone);
-  if (removed) await persist();
+  if (db.getMode() === 'sqlite') db.kvDelete(NS, phone);
+  else if (removed) await persist();
   return removed;
 }
 

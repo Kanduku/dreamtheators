@@ -87,11 +87,11 @@ test('menu intent sends a list and marks read', async () => {
 });
 
 test('about/projects/contact are answered conversationally', async () => {
-  ai.generateReply = async (text) => 'Sure, here’s the human answer to: ' + text;
+  ai.generateReply = async (text) => 'Thank you for your message. Here is the information you requested: ' + text;
   await bot.handleMessage(msg(USER, 'about'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
-  assert.match(reply.body, /human answer/);
+  assert.match(reply.body, /information you requested/i);
 });
 
 test('leave-a-message flow saves submission and notifies owner', async () => {
@@ -121,7 +121,7 @@ test('leave-a-message flow saves submission and notifies owner', async () => {
   assert.match(ownerMsg.body, /Alex/);
 
   // user got confirmation
-  const userConfirm = calls.find((c) => c.type === 'text' && c.to === USER && /got your note|Done/i.test(c.body));
+  const userConfirm = calls.find((c) => c.type === 'text' && c.to === USER && /message has been received|Reference/i.test(c.body));
   assert.ok(userConfirm);
 
   const m = metrics.snapshot();
@@ -162,7 +162,7 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
   await bot.handleMessage(msg(USER, 'quartz pricing schedule?', 'wamid.u1'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply, 'expected a text reply');
-  assert.match(reply.body, /clear karke|bolna chahta hai/i);
+  assert.match(reply.body, /did not fully understand|rephrase/i);
   assert.doesNotMatch(reply.body, /type menu/i);
 });
 
@@ -179,7 +179,7 @@ test('AI failure falls back to a human reply', async () => {
   await bot.handleMessage(msg(USER, 'random question here', 'wamid.ai2'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
-  assert.match(reply.body, /clear karke|bolna chahta hai/i);
+  assert.match(reply.body, /did not fully understand|rephrase/i);
 });
 
 test('smalltalk is handled conversationally', async () => {

@@ -96,15 +96,36 @@ test('keyword intents map to personal bot actions', () => {
   assert.equal(keywordIntent('ok'), null);
 });
 
-test('AI prompt asks for human conversation and language mirroring', () => {
+test('AI prompt asks for professional English conversation', () => {
   const prompt = ai._test.systemPrompt();
-  assert.match(prompt, /real person who owns this number/i);
-  assert.match(prompt, /Do NOT sound like a bot/i);
-  assert.match(prompt, /Mirror the user’s language AND script style/i);
-  assert.match(prompt, /yalavunavu akadanunchi/i);
-  assert.match(prompt, /ask a short clarifying question/i);
-  assert.match(prompt, /Never translate unless the user explicitly asks/i);
+  assert.match(prompt, /representing the owner of this WhatsApp number/i);
+  assert.match(prompt, /Reply in English only/i);
+  assert.match(prompt, /warm, clear, professional, and respectful/i);
+  assert.match(prompt, /Do not present yourself as an AI, bot/i);
+  assert.match(prompt, /ask one brief clarifying question/i);
+  assert.match(prompt, /Use only the approved facts and FAQ below/i);
+  assert.match(prompt, /Return ONLY a JSON object/i);
   assert.doesNotMatch(prompt, /type menu/i);
+});
+
+test('AI output parser accepts JSON and falls back to text', () => {
+  const p = ai._test.parseModelOutput;
+  const j = p('{"reply":"Hello. How can I help you today?","needsClarification":false,"suggestHumanHandoff":false,"reason":"ok"}');
+  assert.equal(j.reply, 'Hello. How can I help you today?');
+  const t = p('Hello. How can I help you today?');
+  assert.equal(t.reply, 'Hello. How can I help you today?');
+});
+
+test('FAQ retrieval returns relevant approved context', () => {
+  const ctx = ai._test.retrieveRelevantFaq('How can I contact you?');
+  assert.match(ctx, /contact/i);
+});
+
+test('language hint enforces English-only professional replies', () => {
+  const d = ai._test.detectLanguageHint;
+  assert.match(d('How are you?'), /Reply only in English/i);
+  assert.match(d('యాలావునావు అక్కడనుంచి'), /Reply only in English/i);
+  assert.match(d('yalavunavu akadanunchi'), /Reply only in English/i);
 });
 
 test('chat memory keeps recent context and expires old threads', () => {

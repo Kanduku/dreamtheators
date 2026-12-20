@@ -1,6 +1,14 @@
 require('dotenv').config();
+const { validateEnv } = require('./utils/validate');
 
-const DEFAULT_COUNTRY_CODE = String(process.env.DEFAULT_COUNTRY_CODE || '91').replace(/\D/g, '') || '91';
+const raw = process.env;
+const envCheck = validateEnv(raw);
+if (!envCheck.ok) {
+  console.error('[config] Invalid environment configuration:');
+  for (const err of envCheck.errors) console.error(` - ${err}`);
+}
+
+const DEFAULT_COUNTRY_CODE = String(raw.DEFAULT_COUNTRY_CODE || '91').replace(/\D/g, '') || '91';
 
 const normalizePhone = (value) => {
   const digits = String(value || '').replace(/\D/g, '');
@@ -11,48 +19,64 @@ const normalizePhone = (value) => {
 
 const config = {
   version: require('../package.json').version,
-  port: Number(process.env.PORT) || 3000,
-  verifyToken: process.env.VERIFY_TOKEN,
-  whatsappToken: process.env.WHATSAPP_TOKEN,
-  phoneNumberId: process.env.PHONE_NUMBER_ID,
-  appSecret: process.env.APP_SECRET,
-  graphVersion: process.env.GRAPH_VERSION || 'v25.0',
-  ownerPhone: normalizePhone(process.env.OWNER_PHONE),
-  dataDir: process.env.DATA_DIR || './data-store',
+  port: Number(raw.PORT) || 3000,
+  verifyToken: raw.VERIFY_TOKEN,
+  whatsappToken: raw.WHATSAPP_TOKEN,
+  phoneNumberId: raw.PHONE_NUMBER_ID,
+  appSecret: raw.APP_SECRET,
+  graphVersion: raw.GRAPH_VERSION || 'v25.0',
+  ownerPhone: normalizePhone(raw.OWNER_PHONE),
+  dataDir: raw.DATA_DIR || './data-store',
   // Where to POST incoming "leave a message" submissions (Make/n8n/Sheets/DB webhook).
-  messageWebhookUrl: process.env.MESSAGE_WEBHOOK_URL || process.env.BOOKING_WEBHOOK_URL || '',
+  messageWebhookUrl: raw.MESSAGE_WEBHOOK_URL || raw.BOOKING_WEBHOOK_URL || '',
   // Optional token required to view full /health details (Authorization: Bearer <token> or ?token=).
-  healthToken: process.env.HEALTH_TOKEN || '',
+  healthToken: raw.HEALTH_TOKEN || '',
   // Country code assumed for 10-digit local numbers (default: 91 for India).
   defaultCountryCode: DEFAULT_COUNTRY_CODE,
 
   // Optional AI fallback - Google Gemini ONLY.
   // No URL is configurable: the Gemini REST endpoint is built in.
-  geminiApiKey: process.env.GEMINI_API_KEY || process.env.AI_API_KEY || '',
-  geminiModel: process.env.GEMINI_MODEL || process.env.AI_MODEL || '', // blank = auto-pick
-  aiTimeoutMs: Number(process.env.AI_TIMEOUT_MS) || 15000,
-  aiEnabled: String(process.env.AI_ENABLED || 'true').toLowerCase() !== 'false',
+  geminiApiKey: raw.GEMINI_API_KEY || raw.AI_API_KEY || '',
+  // Set deliberately to a stable model available to your account. No automatic multi-model fanout.
+  geminiModel: raw.GEMINI_MODEL || raw.AI_MODEL || 'gemini-2.0-flash',
+  aiTimeoutMs: Number(raw.AI_TIMEOUT_MS) || 15000,
+  aiEnabled: String(raw.AI_ENABLED || 'true').toLowerCase() !== 'false',
+  aiTemperature: Number.isFinite(Number(raw.AI_TEMPERATURE)) ? Number(raw.AI_TEMPERATURE) : 0.2,
+
+  // Language behavior: 'english_only' (default, professional) or 'mirror_customer'
+  replyLanguageMode: raw.REPLY_LANGUAGE_MODE || 'english_only',
 
   // Business hours / away replies
-  businessTz: process.env.BUSINESS_TZ || 'Asia/Kolkata',
-  businessStart: process.env.BUSINESS_START || '09:00',
-  businessEnd: process.env.BUSINESS_END || '21:00',
-  businessDays: process.env.BUSINESS_DAYS || '0-6',
+  businessTz: raw.BUSINESS_TZ || 'Asia/Kolkata',
+  businessStart: raw.BUSINESS_START || '09:00',
+  businessEnd: raw.BUSINESS_END || '21:00',
+  businessDays: raw.BUSINESS_DAYS || '0-6',
 
   // Gentle follow-up after a conversation goes quiet
-  followupEnabled: String(process.env.FOLLOWUP_ENABLED || 'true').toLowerCase() !== 'false',
-  followupDelayMs: Number(process.env.FOLLOWUP_DELAY_MS) || 20 * 60 * 1000,
+  followupEnabled: String(raw.FOLLOWUP_ENABLED || 'true').toLowerCase() !== 'false',
+  followupDelayMs: Number(raw.FOLLOWUP_DELAY_MS) || 20 * 60 * 1000,
 
   // Approved template for re-engaging after the 24-hour window
-  templateName: process.env.TEMPLATE_NAME || 'hello_world',
-  templateLang: process.env.TEMPLATE_LANG || 'en_US',
+  templateName: raw.TEMPLATE_NAME || 'hello_world',
+  templateLang: raw.TEMPLATE_LANG || 'en_US',
 
   // In groups, only answer when addressed
-  groupMentionOnly: String(process.env.GROUP_MENTION_ONLY || 'true').toLowerCase() !== 'false',
+  groupMentionOnly: String(raw.GROUP_MENTION_ONLY || 'true').toLowerCase() !== 'false',
+
+  // Privacy / retention
+  messageRetentionDays: Number(raw.MESSAGE_RETENTION_DAYS) || 30,
+  privacyNotice: raw.PRIVACY_NOTICE || 'Your messages may be stored to help the owner respond. Type "delete my data" to remove your saved conversation data.',
+
+  // Observability / infra
+  sentryDsn: raw.SENTRY_DSN || '',
+  redisUrl: raw.REDIS_URL || '',
+  logLevel: raw.LOG_LEVEL || (raw.NODE_ENV === 'test' ? 'silent' : 'info'),
+
+  envErrors: envCheck.errors,
 };
 
 config.missing = ['verifyToken', 'whatsappToken', 'phoneNumberId', 'appSecret'].filter((k) => !config[k]);
-config.isProduction = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
-config.strict = config.isProduction && process.env.STRICT_CONFIG !== 'false';
+config.isProduction = raw.NODE_ENV === 'production' || raw.RENDER === 'true';
+config.strict = config.isProduction && raw.STRICT_CONFIG !== 'false';
 
 module.exports = config;

@@ -29,8 +29,8 @@ const envProjects = [1, 2, 3]
 const PROFILE = {
   botName: env('BOT_NAME', 'My Personal Assistant'),
   ownerName,
-  tagline: env('BOT_TAGLINE', 'Just here to chat'),
-  intro: env('BOT_INTRO', "Hey! 👋 I'm here — ask me anything, or just chat."),
+  tagline: env('BOT_TAGLINE', 'Professional personal assistant'),
+  intro: env('BOT_INTRO', "Hello. I can help you with information and take a message for the owner."),
   about: env(
     'OWNER_ABOUT',
     `Hi, I'm ${ownerName}. I build things, learn fast, and love working on interesting ideas. Use this bot to know more or to reach me directly.`,
@@ -84,9 +84,9 @@ Please choose an option below 👇`,
     '*menu* - show options',
   ])}\n\nYou can also just type your question and I'll do my best to help.`,
 
-  fallback: `Hmm, I didn’t quite get that 😅 Say it another way and I’ll help.`,
+  fallback: "I'm sorry, I did not fully understand your message. Could you please rephrase it so I can assist you?",
 
-  footer: `✨ *${PROFILE.botName}*`,
+  footer: `*${PROFILE.botName}*`,
 };
 
 const menuRows = [

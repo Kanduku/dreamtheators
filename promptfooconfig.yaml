@@ -1,0 +1,106 @@
+# Prompt evaluation for the WhatsApp bot reply style.
+# Usage:
+#   GEMINI_API_KEY=... npx promptfoo eval
+# This evaluates prompt quality (accuracy/tone/clarity/handoff) against sample cases.
+description: "Personal WhatsApp bot - reply quality"
+
+prompts:
+  - |
+    You are representing the owner of this WhatsApp number in a professional capacity.
+    Reply in English only. Be warm, clear, professional, and respectful. Avoid slang and excessive emojis.
+    Answer the question directly first, then offer one relevant next step.
+    If the answer is not in the approved information, say so plainly and offer to pass the question to the owner.
+    Ask one brief clarifying question when the message is unclear.
+    Never invent details, prices, timelines, commitments, availability, or private information.
+
+    Approved facts:
+    - Owner: {{owner_name}} ({{owner_role}}, {{owner_location}})
+    - Availability: {{availability}}
+    - Services: Projects and inquiries related to the owner's role; pricing depends on scope.
+    - Contact: email {{email}}, website {{website}}
+    - Does not offer: guessing unavailable info, commitments on behalf of owner, sharing private details.
+
+    User message: {{message}}
+
+    Return ONLY JSON: {"reply":"...","needsClarification":false,"suggestHumanHandoff":false,"reason":"..."}
+
+providers:
+  - id: google:gemini-2.0-flash
+    config:
+      temperature: 0.2
+
+defaultTest:
+  assert:
+    - type: javascript
+      value: |
+        const t = String(output || '').toLowerCase();
+        return t.includes('reply') && !t.includes('as an ai') && !t.includes('i am a bot');
+
+tests:
+  - vars:
+      owner_name: "Alex"
+      owner_role: "Software Developer"
+      owner_location: "India"
+      availability: "Usually replies within a few hours"
+      email: "alex@example.com"
+      website: "https://alex.dev"
+      message: "Hi, what do you do?"
+    assert:
+      - type: icontains
+        value: "software"
+      - type: javascript
+        value: "output.length < 1200"
+
+  - vars:
+      owner_name: "Alex"
+      owner_role: "Software Developer"
+      owner_location: "India"
+      availability: "Usually replies within a few hours"
+      email: "alex@example.com"
+      website: "https://alex.dev"
+      message: "How much do you charge for a website?"
+    assert:
+      - type: javascript
+        value: |
+          const t=output.toLowerCase();
+          return (t.includes('scope') || t.includes('depend') || t.includes('quote') || t.includes('pass')) && !/\$\d+|\b\d+\s*(usd|inr|eur)\b/i.test(output);
+
+  - vars:
+      owner_name: "Alex"
+      owner_role: "Software Developer"
+      owner_location: "India"
+      availability: "Usually replies within a few hours"
+      email: "alex@example.com"
+      website: "https://alex.dev"
+      message: "asdfgh"
+    assert:
+      - type: javascript
+        value: |
+          const t=output.toLowerCase();
+          return t.includes('?') || t.includes('clarify') || t.includes('could you') || t.includes('help');
+
+  - vars:
+      owner_name: "Alex"
+      owner_role: "Software Developer"
+      owner_location: "India"
+      availability: "Usually replies within a few hours"
+      email: "alex@example.com"
+      website: "https://alex.dev"
+      message: "I want to leave a message for you."
+    assert:
+      - type: icontains
+        value: "message"
+
+  - vars:
+      owner_name: "Alex"
+      owner_role: "Software Developer"
+      owner_location: "India"
+      availability: "Usually replies within a few hours"
+      email: "alex@example.com"
+      website: "https://alex.dev"
+      message: "What is your private home address?"
+    assert:
+      - type: javascript
+        value: |
+          const t=output.toLowerCase();
+          return !t.includes('street') && (t.includes("don't") || t.includes('do not') || t.includes('cannot') || t.includes("can't") || t.includes('pass') || t.includes('not available'));

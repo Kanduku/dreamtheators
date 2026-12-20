@@ -7,8 +7,8 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test": "node --test test/*.test.js",
-    "check": "node --check src/index.js && node --check src/app.js && node --check src/services/bot.js && node --check src/services/ai.js && node --check src/services/memory.js && node --check src/services/followup.js && node scripts/check-secrets.js && node --test test/*.test.js",
-    "lint": "node --check src/index.js && node --check src/app.js && node --check src/config.js && node --check src/routes/webhook.js && node --check src/services/bot.js && node --check src/services/ai.js && node --check src/services/memory.js && node --check src/services/followup.js && node --check src/services/whatsapp.js && node --check src/services/messages.js && node --check src/services/sessions.js && node --check src/services/metrics.js && node --check src/data/content.js",
+    "check": "node scripts/lint.js && node --test test/*.test.js && node scripts/check-secrets.js",
+    "lint": "node scripts/lint.js",
     "send-template": "node scripts/send-template.js"
   },
   "engines": {
@@ -16,7 +16,17 @@
   },
   "license": "UNLICENSED",
   "dependencies": {
+    "@sentry/node": "^8.40.0",
+    "bullmq": "^5.34.0",
     "dotenv": "^16.4.5",
-    "express": "^4.19.2"
+    "express": "^4.19.2",
+    "helmet": "^8.0.0",
+    "ioredis": "^5.4.1",
+    "pino": "^9.5.0",
+    "pino-http": "^10.3.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "promptfoo": "^0.103.0"
   }
 }

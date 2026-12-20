@@ -73,35 +73,34 @@ Edit `src/data/content.js` and replace the placeholders with your real info:
 
 This is the only file you need to change to personalize the bot. The server logs a warning on startup if placeholders are still present.
 
-## Answer any message (human chat + Gemini only)
+## Conversational replies (Gemini only, professional)
 
-The bot chats **like a human**. Only real actions stay deterministic: the `menu` button/list, the "leave a message" flow, owner commands, and cancel. Greetings, small talk, about/projects/contact/help, and every other free-form message are answered conversationally by **Google Gemini only** — no canned menu dumps, no "I didn't catch that" dead ends.
+The bot replies in a **warm, clear, professional voice**. Only real actions stay deterministic: the `menu` button/list, the "leave a message" flow, owner commands, and cancel. Other free-form messages are answered conversationally by **Google Gemini only**.
 
-What it now does:
-- Understands any language and mirrors script/style (including romanized Telugu/Tamil/Hinglish, e.g. `yalavunavu akadanunchi`).
-- Keeps short conversation memory (14 messages, 1 hour) + a compact per-user memory saved to `data-store/ai-memory.json` across restarts.
-- Handles **voice notes**: downloads audio, transcribes with Gemini, then replies naturally.
-- Human handoff on urgent requests (`call me`, `urgent`, `real person`): alerts owner and asks for details.
-- Business-hours/away awareness (`BUSINESS_TZ/START/END/DAYS`) so it can reply like you are asleep/away.
-- Gentle follow-up after silence (respects the 24-hour WhatsApp window; uses template when needed).
-- Smart quick-reply chips only when relevant (not every message).
-- Sentiment-aware tone for frustrated users.
-- Group-safe: in groups replies only when mentioned (configurable).
-
-Only one thing is required: a Gemini API key in `.env` (or on Render). There is **no URL to configure** — the Gemini REST endpoint is built into `src/services/ai.js`, and no other AI provider/key is used.
+What it does:
+- Uses **one configured Gemini model** (`GEMINI_MODEL`) consistently (no multi-model fanout). Default: `gemini-2.0-flash` (set this deliberately to the strongest stable model available to your account).
+- Low-temperature, grounded replies (`AI_TEMPERATURE=0.2` default) + approved FAQ/profile facts from `src/data/content.js` and `src/data/faq.js`.
+- Structured model output (JSON with `reply` + internal flags) validated in code; actions (message save, confirmations, notifications) remain code-controlled.
+- English-only by default (`REPLY_LANGUAGE_MODE=english_only`); set `REPLY_LANGUAGE_MODE=mirror_customer` to mirror customer language when you want that behavior.
+- Keeps short conversation memory (14 messages, 1 hour) + a compact per-user summary stored durably.
+- Handles **voice notes** (Gemini transcription) and replies professionally.
+- Human handoff on urgent requests; business-hours awareness; gentle follow-ups (24h window respected).
+- Smart quick-reply chips only when relevant; sentiment-aware tone.
+- Group-safe (mention-only by default).
+- Privacy controls: `privacy` notice and `delete my data`.
 
 ```bash
 GEMINI_API_KEY=<your-gemini-key>
-# Optional: leave blank to auto-select (gemini-3.5-flash-lite, then gemini-3.8-flash)
-# GEMINI_MODEL=
-# AI_TIMEOUT_MS=15000
-# AI_ENABLED=true
+GEMINI_MODEL=gemini-2.0-flash   # choose a stable model available to your account
+AI_TEMPERATURE=0.2
+REPLY_LANGUAGE_MODE=english_only
+AI_TIMEOUT_MS=15000
+AI_ENABLED=true
 ```
 
-Personalize your identity in `.env` (see `.env.example`): `OWNER_NAME`, `OWNER_ROLE`, `OWNER_CITY`, `OWNER_AVAILABILITY`, contact/socials, and `OWNER_PROJECT_1/2/3` (`Name|Description|Link`). The AI prompt is built from this, so replies stay grounded in your real info and never invent details.
+Personalize identity/approved facts in `.env` (`OWNER_*`, projects) and extend `src/data/faq.js` for services/pricing/policies. If the answer is not in approved info, the bot should say so and offer to pass the question to the owner.
 
-If `GEMINI_API_KEY` is missing or the Gemini call fails, the bot still replies with a helpful human message — no silent dead ends.
-
+Prompt evaluation: see `docs/prompt-eval.md` and `promptfooconfig.yaml` (Promptfoo).
 ## How messages are stored
 
 When someone uses **Leave a message**, the bot:

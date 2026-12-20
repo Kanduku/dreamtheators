@@ -1,15 +1,15 @@
 const { randomBytes } = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const wa = require('./whatsapp');
-const { saveMessage } = require('./messages');
+const messages = require('./messages');
 const sessions = require('./sessions');
 const config = require('../config');
 const metrics = require('./metrics');
 const C = require('../data/content');
 const ai = require('./ai');
 const followup = require('./followup');
+const memory = require('./memory');
 const { maskPhone } = require('../utils/format');
+const { logger } = require('../utils/logger');
 
 const MAX_NAME_LEN = 80;
 const MAX_MESSAGE_LEN = 1000;
@@ -229,49 +229,53 @@ async function handleFreeform(to, text, options = {}) {
   }
 
   // No AI configured or AI failed: still stay human, never dump a menu.
-  await safeSend(to, "Hmm, I didn’t quite get that 😅 Kya bolna chahta hai? Thoda clear karke bhej de.");
+  await safeSend(to, "I’m sorry, I did not fully understand your message. Could you please rephrase it so I can assist you?");
   return 'human_fallback';
 }
 
 function lastMessages(limit = 5) {
-  const file = path.join(config.dataDir, 'messages.jsonl');
   try {
-    const lines = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
-    return lines.slice(-limit).map((line) => {
-      try { return JSON.parse(line); } catch { return null; }
-    }).filter(Boolean);
+    return messages.listRecent(limit);
   } catch (err) {
-    if (err.code === 'ENOENT') return [];
-    throw err;
+    console.error('[bot] could not read messages:', err.message);
+    return [];
   }
 }
 
 async function handleOwnerCommand(to, text) {
-  const cmd = text.trim().split(/\s+/)[0].toLowerCase();
+  const parts = text.trim().split(/\s+/);
+  const cmd = (parts[0] || '').toLowerCase();
+  const arg = parts.slice(1).join(' ').trim();
   if (cmd === '/stats') {
     const m = metrics.snapshot();
     return wa.text(to,
       `📊 *Bot stats*\n${C.LINE}\n` +
       `Messages in: ${m.messagesIn}\nHandled: ${m.messagesHandled}\nSaved messages: ${m.messages}\n` +
       `Flow completed: ${m.messageFlowCompleted}\nFlow abandoned: ${m.messageFlowAbandoned}\n` +
-      `Rate limited: ${m.rateLimited}\nAPI failures: ${m.apiFailures}\nDelivery failures: ${m.deliveryFailures}`);
+      `Rate limited: ${m.rateLimited}\nAPI failures: ${m.apiFailures}\nDelivery issues: ${m.deliveryFailures}\n` +
+      `AI replies: ${m.aiReplies || 0}\nAI failures: ${m.aiFailures || 0}\nHandoffs: ${m.handoffs || 0}\nFollow-ups sent: ${m.followupsSent || 0}\n` +
+      `Uptime: ${Math.round(process.uptime())}s`);
   }
-  if (cmd === '/last') {
-    const items = lastMessages(5);
-    if (!items.length) return wa.text(to, 'No saved messages yet.');
-    const body = items.map((m) => {
-      const when = m.createdAt ? new Date(m.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '-';
-      const contact = m.contact ? ` (${m.contact})` : '';
-      const msg = String(m.message || '').slice(0, 120);
-      return `• *${m.name || 'Unknown'}*${contact}\n  ${msg}\n  _${when}_  [${m.id || '-'}]`;
-    }).join('\n\n');
-    return wa.text(to, `🗂️ *Last messages*\n${C.LINE}\n${body}`);
+  if (cmd === '/inbox' || cmd === '/last') {
+    const rows = lastMessages(5);
+    if (!rows.length) return wa.text(to, 'Inbox is empty.');
+    const body = rows.map((r) => `• ${r.id} [${r.status || 'new'}] (${r.name || 'unknown'})\n  ${String(r.message || '').slice(0, 80)}`).join('\n\n');
+    return wa.text(to, `📥 *Recent messages*\n${C.LINE}\n${body}`);
+  }
+  if (cmd === '/handled') {
+    if (!arg) return wa.text(to, 'Usage: /handled <MSG-ID>');
+    const ok = messages.markHandled(arg);
+    return wa.text(to, ok ? `Marked ${arg} as handled.` : `Could not find ${arg}.`);
+  }
+  if (cmd === '/delete') {
+    if (!arg) return wa.text(to, 'Usage: /delete <MSG-ID>');
+    const row = messages.getById(arg);
+    if (!row) return wa.text(to, `Could not find ${arg}.`);
+    const deleted = typeof messages.deleteById === 'function' ? messages.deleteById(arg) : messages.markHandled(arg);
+    return wa.text(to, deleted ? `Deleted ${arg}.` : `Could not delete ${arg}.`);
   }
   if (cmd === '/help' || cmd === '/commands') {
-    return wa.text(to,
-      `🛠️ *Owner commands*\n${C.LINE}\n` +
-      `• /stats - show counters\n• /last - show last 5 saved messages\n• /help - this message\n\n` +
-      `Tip: send \`menu\` to see the public bot menu.`);
+    return wa.text(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/handled <id> - mark a message handled\n/delete <id> - delete/mark handled\n/help - this message');
   }
   return null;
 }
@@ -333,6 +337,21 @@ async function handleMessage(msg) {
       }
     }
 
+    // Privacy: allow users to delete their stored data.
+    if (/^(delete my data|delete my info|privacy)$/i.test(input.text.trim())) {
+      if (/^privacy$/i.test(input.text.trim())) {
+        await safeSend(to, config.privacyNotice);
+      } else {
+        memory.remove(to);
+        ai.clearHistory(to);
+        const deleted = messages.deleteForPhone(to);
+        sessions.remove(to);
+        await safeSend(to, `Your saved conversation data has been removed.${deleted ? ` (${deleted} message record(s) deleted)` : ''}`);
+      }
+      metrics.inc('messagesHandled');
+      return;
+    }
+
     if (owner && t.startsWith('/')) {
       const handled = await handleOwnerCommand(to, t);
       if (handled) {
@@ -388,7 +407,7 @@ Message ID: ${msg.id || '-'}
     if (!intent && session) {
       await continueMessageFlow(to, session, input);
       metrics.inc('messagesHandled');
-      followup.schedule(to, "Hey, still there? 😊 If you want to finish that note, I'm here.");
+      followup.schedule(to, "Just checking in. If you would like to continue, I am here to assist you.");
       return;
     }
 
@@ -423,7 +442,7 @@ Message ID: ${msg.id || '-'}
     console.error('[bot] handleMessage failed:', err);
     try {
       const to = msg?.from;
-      if (to) await wa.text(to, "Sorry, something went wrong on my side 😅 Try again in a sec.");
+      if (to) await wa.text(to, "I apologize, but something went wrong on my side. Please try again in a moment.");
     } catch (_) {
       // last resort: nothing more we can do
     }
@@ -433,7 +452,7 @@ Message ID: ${msg.id || '-'}
 // ---------------- leave-a-message flow ----------------
 async function startMessageFlow(to) {
   await sessions.set(to, { step: 'name', data: {}, ts: Date.now() });
-  await safeSend(to, "Sure, I'll pass it on 🙂 What's your name?\n_(Type cancel anytime to stop.)_");
+  await safeSend(to, "Certainly. I can pass your message along. May I have your name, please?\n_(Type cancel at any time to stop.)_");
 }
 
 async function continueMessageFlow(to, s, input) {
@@ -443,26 +462,26 @@ async function continueMessageFlow(to, s, input) {
 
   switch (s.step) {
     case 'name':
-      if (text.length < 2) return safeSend(to, 'Do me a favour and type your name 🙂');
-      if (text.length > MAX_NAME_LEN) return safeSend(to, `That name’s a bit long — under ${MAX_NAME_LEN} characters please.`);
+      if (text.length < 2) return safeSend(to, 'Please provide your name.');
+      if (text.length > MAX_NAME_LEN) return safeSend(to, `Please keep your name under ${MAX_NAME_LEN} characters.`);
       d.name = text;
       s.step = 'contact';
       await sessions.set(to, s);
-      return safeSend(to, `Nice to meet you, ${d.name}! How can I reach you back? Email or phone is fine.\n\n_Type skip if you’d rather not share._`);
+      return safeSend(to, `Thank you, ${d.name}. What is the best way to reach you (email or phone number)?\n\n_Type skip if you prefer not to share contact details._`);
 
     case 'contact': {
       if (t !== 'skip' && text.length > MAX_CONTACT_LEN) {
-        return safeSend(to, `That’s a bit long — under ${MAX_CONTACT_LEN} characters, or just type skip.`);
+        return safeSend(to, `Please keep contact details under ${MAX_CONTACT_LEN} characters, or type skip.`);
       }
       d.contact = (t === 'skip' || !text) ? '' : text;
       s.step = 'message';
       await sessions.set(to, s);
-      return safeSend(to, 'Got it. What did you want to say?');
+      return safeSend(to, 'Thank you. Please share the message you would like me to pass along.');
     }
 
     case 'message':
-      if (text.length < 2) return safeSend(to, 'Hmm, that’s too short — type a little more so I can pass it along.');
-      if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `That’s ${text.length} characters — can you keep it under ${MAX_MESSAGE_LEN}?`);
+      if (text.length < 2) return safeSend(to, 'Please provide a brief message so I can pass it along.');
+      if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep your message under ${MAX_MESSAGE_LEN} characters (current length: ${text.length}).`);
       d.message = text;
       s.step = 'confirm';
       await sessions.set(to, s);
@@ -470,12 +489,12 @@ async function continueMessageFlow(to, s, input) {
 
     case 'confirm':
       if (input.id === 'confirm' || /^(yes|y|confirm|ok|okay|send)$/i.test(text)) return finalise(to, s);
-      return followUpButtonsOrConfirm(to, 'Want me to send it, or should we scrap it?');
+      return followUpButtonsOrConfirm(to, 'Please confirm: would you like me to send this message, or cancel it?');
 
     default:
       await sessions.remove(to);
       metrics.inc('messageFlowAbandoned');
-      return safeSend(to, "Let’s start fresh — what’s on your mind?");
+      return safeSend(to, "Let's start over. How may I assist you?");
   }
 }
 
@@ -500,7 +519,7 @@ async function finalise(to, s) {
   const d = s.data;
   const id = `MSG-${randomBytes(4).toString('hex').toUpperCase()}`;
 
-  const saved = await saveMessage({
+  const saved = await messages.saveMessage({
     id,
     phone: to,
     name: d.name,
@@ -509,9 +528,12 @@ async function finalise(to, s) {
     createdAt: new Date().toISOString(),
   });
 
-  const warn = saved ? '' : '\n\n_(Small hiccup saving it on my side, but you’ll still get a reply.)_';
+  const warn = saved ? '' : '\n\n_(There was an issue saving this message on my side, but it may still have been delivered.)_';
   await safeSend(to,
-    `Done — I’ve got your note and will get back to you 🙂\n🔖 Ref: *${id}*\n\n${summary(d)}${warn}`);
+    `Your message has been received. I will get back to you as soon as possible.
+Reference: *${id}*
+
+${summary(d)}${warn}`);
 
   if (config.ownerPhone && !isOwner(to)) {
     await wa.text(config.ownerPhone, `🔔 *New message ${id}*\n📱 +${to}\n\n${summary(d)}`);
