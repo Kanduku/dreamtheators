@@ -105,3 +105,4 @@ process.on('uncaughtException', (err) => {
 });
 
 void start();
+
