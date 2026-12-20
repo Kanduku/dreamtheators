@@ -9,7 +9,7 @@ const MAX_INPUT_CHARS = 1200;
 const MAX_HISTORY = 14;
 const MAX_REPLY_CHARS = 900;
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const DEFAULT_MODEL = 'gemini-2.0-flash';
+const DEFAULT_MODEL = 'gemini-3.5-flash';
 
 const history = new Map();
 const HISTORY_TTL_MS = 60 * 60 * 1000;

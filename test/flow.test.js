@@ -162,7 +162,7 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
   await bot.handleMessage(msg(USER, 'quartz pricing schedule?', 'wamid.u1'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply, 'expected a text reply');
-  assert.match(reply.body, /did not fully understand|rephrase/i);
+  assert.match(reply.body, /assist with questions|share a bit more detail/i);
   assert.doesNotMatch(reply.body, /type menu/i);
 });
 
@@ -179,7 +179,7 @@ test('AI failure falls back to a human reply', async () => {
   await bot.handleMessage(msg(USER, 'random question here', 'wamid.ai2'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
-  assert.match(reply.body, /did not fully understand|rephrase/i);
+  assert.match(reply.body, /assist with questions|share a bit more detail/i);
 });
 
 test('smalltalk is handled conversationally', async () => {

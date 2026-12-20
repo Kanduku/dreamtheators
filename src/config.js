@@ -38,7 +38,7 @@ const config = {
   // No URL is configurable: the Gemini REST endpoint is built in.
   geminiApiKey: raw.GEMINI_API_KEY || raw.AI_API_KEY || '',
   // Set deliberately to a stable model available to your account. No automatic multi-model fanout.
-  geminiModel: raw.GEMINI_MODEL || raw.AI_MODEL || 'gemini-2.0-flash',
+  geminiModel: raw.GEMINI_MODEL || raw.AI_MODEL || 'gemini-3.5-flash',
   aiTimeoutMs: Number(raw.AI_TIMEOUT_MS) || 15000,
   aiEnabled: String(raw.AI_ENABLED || 'true').toLowerCase() !== 'false',
   aiTemperature: Number.isFinite(Number(raw.AI_TEMPERATURE)) ? Number(raw.AI_TEMPERATURE) : 0.2,

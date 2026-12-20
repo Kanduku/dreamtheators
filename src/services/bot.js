@@ -256,7 +256,12 @@ async function handleFreeform(to, text, options = {}) {
     await safeSend(to, direct);
     return 'faq_direct';
   }
+
+  // Try Gemini first (only AI provider).
   if (config.aiEnabled) {
+    if (!config.geminiApiKey) {
+      logger.error('ai.missing_gemini_api_key');
+    }
     const reply = await generateReplyLimited(text, to, options);
     if (reply) {
       const quick = quickRepliesFor(text);
@@ -268,10 +273,12 @@ async function handleFreeform(to, text, options = {}) {
       }
       return 'human_reply';
     }
+    logger.warn({ from: maskPhone(to), aiEnabled: config.aiEnabled, hasGeminiKey: Boolean(config.geminiApiKey), model: config.geminiModel }, 'ai.reply_unavailable_fallback');
   }
 
-  // No AI configured or AI failed: still stay human, never dump a menu.
-  await safeSend(to, "I’m sorry, I did not fully understand your message. Could you please rephrase it so I can assist you?");
+  // Safe fallback when AI is unavailable/misconfigured. Keep it helpful and English-only.
+  const fallback = `I can assist with questions about ${C.PROFILE.ownerName}, available services/projects, contact details, or taking a message for the owner. Could you please share a bit more detail so I can help?`;
+  await safeSend(to, fallback);
   return 'human_fallback';
 }
 
