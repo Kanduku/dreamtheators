@@ -166,6 +166,77 @@ async function createBookingRequest({ id, phone, name, contact, service, preferr
   return record;
 }
 
+async function createExpense({ ownerPhone, amount, currency = null, description, spentAt = null }) {
+  requireMongo();
+  const numericAmount = Number(amount);
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) throw new Error('Expense amount must be positive');
+  const memo = redactSensitiveText(description).trim().slice(0, 300);
+  if (!memo) throw new Error('Expense description is required');
+  const code = /^[A-Z]{3}$/.test(String(currency || '').toUpperCase()) ? String(currency).toUpperCase() : null;
+  const occurredAt = spentAt instanceof Date && Number.isFinite(spentAt.getTime()) ? spentAt : null;
+  const now = new Date();
+  const record = {
+    _id: createId('EXP'),
+    owner_phone: String(ownerPhone),
+    amount: Math.round(numericAmount * 100) / 100,
+    currency: code,
+    description: memo,
+    spent_at: occurredAt,
+    created_at: now,
+    updated_at: now,
+  };
+  await (await mongo.collection('admin_expenses')).insertOne(record);
+  return record;
+}
+
+async function listExpenses(ownerPhone, limit = 10) {
+  requireMongo();
+  return (await mongo.collection('admin_expenses'))
+    .find({ owner_phone: String(ownerPhone) })
+    .sort({ created_at: -1 })
+    .limit(Math.min(50, Math.max(1, Number(limit) || 10)))
+    .toArray();
+}
+
+async function createReminder({ ownerPhone, text, dueAt }) {
+  requireMongo();
+  const reminderText = redactSensitiveText(text).trim().slice(0, 300);
+  const due = dueAt instanceof Date ? dueAt : new Date(dueAt);
+  if (!reminderText) throw new Error('Reminder text is required');
+  if (!Number.isFinite(due.getTime()) || due.getTime() <= Date.now()) throw new Error('Reminder time must be in the future');
+  const now = new Date();
+  const reminder = {
+    _id: createId('REM'),
+    owner_phone: String(ownerPhone),
+    text: reminderText,
+    due_at: due,
+    status: 'pending',
+    attempts: 0,
+    created_at: now,
+    updated_at: now,
+  };
+  await (await mongo.collection('admin_reminders')).insertOne(reminder);
+  return reminder;
+}
+
+async function listReminders(ownerPhone, limit = 10, status = 'pending') {
+  requireMongo();
+  return (await mongo.collection('admin_reminders'))
+    .find({ owner_phone: String(ownerPhone), status })
+    .sort({ due_at: 1 })
+    .limit(Math.min(50, Math.max(1, Number(limit) || 10)))
+    .toArray();
+}
+
+async function cancelReminder(ownerPhone, id) {
+  requireMongo();
+  const result = await (await mongo.collection('admin_reminders')).updateOne(
+    { _id: String(id), owner_phone: String(ownerPhone), status: 'pending' },
+    { $set: { status: 'cancelled', updated_at: new Date() } },
+  );
+  return result.matchedCount > 0;
+}
+
 async function cancelBooking(phone, id) {
   requireMongo();
   const result = await (await mongo.collection('bookings')).updateOne(
@@ -223,6 +294,8 @@ async function deleteUserData(phone) {
       database.collection('sessions').deleteOne({ _id: sender }, { session }),
       database.collection('followups').deleteOne({ _id: sender }, { session }),
       database.collection('human_handoffs').deleteOne({ _id: sender }, { session }),
+      database.collection('admin_expenses').deleteMany({ owner_phone: sender }, { session }),
+      database.collection('admin_reminders').deleteMany({ owner_phone: sender }, { session }),
       questionIds.length
         ? database.collection('reply_feedback').deleteMany({ question_id: { $in: questionIds } }, { session })
         : Promise.resolve({ deletedCount: 0 }),
@@ -235,5 +308,6 @@ module.exports = {
   saveItem, listItems, markTaskDone, deleteItem, savePreference, getPreferences,
   findItem,
   recordConversation, recentConversation, findOrder, findBooking, createBookingRequest,
-  getBookingById, setBookingStatus, cancelBooking, setHandoff, hasActiveHandoff, clearHandoff, deleteUserData,
+  getBookingById, setBookingStatus, cancelBooking, createExpense, listExpenses,
+  createReminder, listReminders, cancelReminder, setHandoff, hasActiveHandoff, clearHandoff, deleteUserData,
 };

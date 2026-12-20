@@ -84,6 +84,7 @@ test('Mongo record services scope notes, preferences, conversations, orders, and
     'saved_items', 'user_preferences', 'conversation_messages', 'orders', 'bookings',
     'messages', 'webhook_events', 'outbound_messages', 'unanswered_questions',
     'conversation_memory', 'sessions', 'followups', 'reply_feedback', 'human_handoffs',
+    'admin_expenses', 'admin_reminders',
   ]) {
     collections.set(name, new Collection());
   }
@@ -122,6 +123,31 @@ test('Mongo record services scope notes, preferences, conversations, orders, and
     assert.equal(await records.findBooking('user-b', 'BKG-123'), null);
     assert.equal(await records.cancelBooking('user-a', 'BKG-123'), true);
     assert.equal((await records.findBooking('user-a', 'BKG-123')).status, 'cancelled');
+
+    const expense = await records.createExpense({
+      ownerPhone: 'owner-a',
+      amount: 250,
+      currency: 'inr',
+      description: 'Tea and snacks',
+    });
+    await records.createExpense({ ownerPhone: 'owner-b', amount: 500, description: 'Private expense' });
+    assert.equal(expense.currency, 'INR');
+    assert.equal(expense.description, 'Tea and snacks');
+    assert.deepEqual((await records.listExpenses('owner-a')).map((item) => item.description), ['Tea and snacks']);
+
+    const reminder = await records.createReminder({
+      ownerPhone: 'owner-a',
+      text: 'Call Sam',
+      dueAt: new Date(Date.now() + 60_000),
+    });
+    await records.createReminder({
+      ownerPhone: 'owner-b',
+      text: 'Private reminder',
+      dueAt: new Date(Date.now() + 120_000),
+    });
+    assert.deepEqual((await records.listReminders('owner-a')).map((item) => item.text), ['Call Sam']);
+    assert.equal(await records.cancelReminder('owner-a', reminder._id), true);
+    assert.equal(await records.cancelReminder('owner-b', reminder._id), false);
 
     await records.setHandoff('user-a', 'customer requested a person');
     await records.deleteUserData('user-a');

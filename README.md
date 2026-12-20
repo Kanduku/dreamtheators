@@ -10,6 +10,7 @@ Node.js + Express WhatsApp Cloud API chatbot for a personal WhatsApp number. Whe
 - route About, Projects, Contact, and Help menu selections to their matching response; sample project placeholders are not shown to users
 - look up a user's saved notes, tasks, preferences, conversation history, order status, and booking status from MongoDB
 - save notes, tasks, preferences, booking requests, and human handoffs; sensitive/destructive actions require confirmation
+- provide owner-only personal-assistant features for expense logging, receipt review, reminders, open tasks, and pending/unanswered summaries
 
 Profile details are loaded from `bot.config.json`; approved FAQ answers are in `src/data/faq.js`. Additional approved reference material can be added as Markdown or text files in `knowledge/`.
 
@@ -135,9 +136,19 @@ From the configured `OWNER_PHONE`, send these WhatsApp messages:
 
 - `/stats` — show counters
 - `/last` — show the last 5 saved messages
+- `/pending` — summarize open tasks, pending reminders, unanswered questions, and new messages
+- `/expense <amount> on <description>` or `Spent <amount> on <description>` — log an expense; the bot asks for missing details
+- `/expenses` — list recent expenses, without combining different or unspecified currencies
+- `/remind <task> <date and time>` or `Remind me to <task> <date and time>` — create a reminder
+- `/reminders` — list pending reminders
+- `/reminder <ID> cancel` — cancel a reminder after confirmation
+- `/notes` and `/tasks` — list saved notes and open tasks; natural-language note/task saves are also supported
+- Send a receipt image to review its visible amount and purchase description; confirm before the expense is saved
 - `/unanswered` — review unclear/unanswered questions
 - `/approve <ID> | <English answer>` — approve a grounded answer (never auto-published)
 - `/help` — list owner commands
+
+These admin actions are restricted to `OWNER_PHONE`. Customer messages cannot create or view owner expenses/reminders. Receipt extraction does not save anything unless the owner confirms the displayed details. Reminder dates and times use the app's configured business timezone (`Asia/Kolkata`).
 
 ## Health & ops
 

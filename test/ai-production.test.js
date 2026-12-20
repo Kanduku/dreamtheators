@@ -105,3 +105,56 @@ test('non-English output is accepted without forced translation', async () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('receipt extraction accepts only structured visible facts from the configured Gemini model', async () => {
+  const originalFetch = global.fetch;
+  const original = {
+    apiKey: config.geminiApiKey,
+    model: config.geminiModel,
+    enabled: config.aiEnabled,
+  };
+  const calls = [];
+  global.fetch = async (url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return {
+      ok: true,
+      json: async () => ({
+        candidates: [{
+          content: {
+            parts: [{
+              text: '{"isReceipt":true,"amount":250.5,"currency":"inr","description":"Tea and snacks","date":"2025-03-10"}',
+            }],
+          },
+        }],
+      }),
+    };
+  };
+  config.geminiApiKey = 'test-key';
+  config.geminiModel = 'gemini-3.5-flash';
+  config.aiEnabled = true;
+  try {
+    const receipt = await ai.extractReceiptFacts(Buffer.from('image'), 'image/jpeg');
+    assert.deepEqual(receipt, {
+      isReceipt: true,
+      amount: 250.5,
+      currency: 'INR',
+      description: 'Tea and snacks',
+      spentAt: new Date('2025-03-10T00:00:00.000Z'),
+    });
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].url.endsWith('/gemini-3.5-flash:generateContent'));
+
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({ candidates: [{ content: { parts: [{ text: '{"isReceipt":true,"amount":500,"currency":null,"description":"Cafe","date":"2025-02-31"}' }] } }] }),
+    });
+    const invalidDate = await ai.extractReceiptFacts(Buffer.from('image'), 'image/jpeg');
+    assert.equal(invalidDate.spentAt, null);
+    assert.equal(invalidDate.currency, null);
+  } finally {
+    global.fetch = originalFetch;
+    config.geminiApiKey = original.apiKey;
+    config.geminiModel = original.model;
+    config.aiEnabled = original.enabled;
+  }
+});

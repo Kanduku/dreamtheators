@@ -239,6 +239,108 @@ function parseTime(t) {
   return { h: Number(m[1]), m: Number(m[2]) };
 }
 
+function zonedDateParts(date, timeZone = config.businessTz) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    weekday: 'short',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  return Object.fromEntries(parts.filter((part) => part.type !== 'literal').map((part) => [part.type, part.value]));
+}
+
+function localDateTimeToUtc(year, month, day, hour, minute, timeZone = config.businessTz) {
+  const desired = Date.UTC(year, month - 1, day, hour, minute);
+  let timestamp = desired;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const parts = zonedDateParts(new Date(timestamp), timeZone);
+    const actual = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour),
+      Number(parts.minute),
+    );
+    timestamp += desired - actual;
+  }
+  return new Date(timestamp);
+}
+
+function parseReminderDueAt(text, now = new Date()) {
+  const source = String(text || '').toLowerCase();
+  const relative = source.match(/\bin\s+(\d+)\s+(minutes?|mins?|hours?|hrs?|days?)\b/i);
+  if (relative) {
+    const amount = Number(relative[1]);
+    const unit = relative[2].toLowerCase();
+    const multiplier = /^m/.test(unit) ? 60000 : /^h/.test(unit) ? 3600000 : 86400000;
+    const due = new Date(now.getTime() + amount * multiplier);
+    return due.getTime() > now.getTime() ? due : null;
+  }
+
+  const timeMatch = source.match(/\b(?:at\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b|\b(?:at\s*)?([01]?\d|2[0-3]):([0-5]\d)\b/i);
+  if (!timeMatch) return null;
+  let hour = Number(timeMatch[1] || timeMatch[4]);
+  const minute = Number(timeMatch[2] || timeMatch[5] || 0);
+  const meridiem = (timeMatch[3] || '').toLowerCase();
+  if (meridiem) {
+    if (hour < 1 || hour > 12) return null;
+    hour = (hour % 12) + (meridiem === 'pm' ? 12 : 0);
+  }
+  if (hour > 23 || minute > 59) return null;
+
+  const localNow = zonedDateParts(now);
+  let year = Number(localNow.year);
+  let month = Number(localNow.month);
+  let day = Number(localNow.day);
+  const isoDate = source.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+  const slashDate = source.match(/\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b/);
+  if (isoDate) {
+    year = Number(isoDate[1]);
+    month = Number(isoDate[2]);
+    day = Number(isoDate[3]);
+  } else if (slashDate) {
+    day = Number(slashDate[1]);
+    month = Number(slashDate[2]);
+    year = Number(slashDate[3]);
+  } else if (/\btomorrow\b/.test(source)) {
+    const tomorrow = new Date(Date.UTC(year, month - 1, day + 1));
+    year = tomorrow.getUTCFullYear();
+    month = tomorrow.getUTCMonth() + 1;
+    day = tomorrow.getUTCDate();
+  } else if (/\bnext\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(source)) {
+    const target = source.match(/\bnext\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/)[1];
+    const weekdays = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    const currentDay = weekdays.indexOf(localNow.weekday.toLowerCase().slice(0, 3));
+    const targetDay = weekdays.findIndex((weekday) => target.startsWith(weekday));
+    const delta = ((targetDay - currentDay + 7) % 7) || 7;
+    const nextDay = new Date(Date.UTC(year, month - 1, day + delta));
+    year = nextDay.getUTCFullYear();
+    month = nextDay.getUTCMonth() + 1;
+    day = nextDay.getUTCDate();
+  } else if (!/\btoday\b/.test(source)) {
+    return null;
+  }
+
+  const checkedDate = new Date(Date.UTC(year, month - 1, day));
+  if (checkedDate.getUTCFullYear() !== year || checkedDate.getUTCMonth() !== month - 1 || checkedDate.getUTCDate() !== day) return null;
+  const due = localDateTimeToUtc(year, month, day, hour, minute);
+  return due.getTime() > now.getTime() ? due : null;
+}
+
+function splitReminderTask(text) {
+  let source = String(text || '').trim();
+  const prefix = source.match(/^(?:in\s+\d+\s+(?:minutes?|mins?|hours?|hrs?|days?)|today|tomorrow|on\s+\d{4}-\d{1,2}-\d{1,2}|on\s+\d{1,2}[/-]\d{1,2}[/-]\d{4}|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?\s+(?:to\s+)?([\s\S]+)$/i);
+  if (prefix) return prefix[1].trim();
+  const marker = source.match(/\b(?:today|tomorrow|on\s+\d{4}-\d{1,2}-\d{1,2}|on\s+\d{1,2}[/-]\d{1,2}[/-]\d{4}|in\s+\d+\s+(?:minutes?|mins?|hours?|hrs?|days?)|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/i);
+  if (marker) source = source.slice(0, marker.index);
+  return source.replace(/\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?$/i, '').trim();
+}
+
 function containsDateTime(text) {
   if (/\b(hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo)\b/i.test(String(text || ''))) return true;
   return /\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/i.test(String(text || ''));
@@ -405,7 +507,7 @@ async function notifyBookingStatus(booking, status) {
 
 async function handleRecordRequest(to, text) {
   const source = redactSensitiveText(text).trim();
-  const saveItemMatch = source.match(/^(?:save|remember)(?:\s+this)?\s+(note|task)\s*[:\-]?\s*([\s\S]+)$/i);
+  const saveItemMatch = source.match(/^(?:save|remember|add|create)(?:\s+this)?\s+(?:a\s+)?(note|task)\s*[:\-]?\s*([\s\S]+)$/i);
   const reminderMatch = source.match(/^remind me to\s+([\s\S]+)$/i);
   if (saveItemMatch || reminderMatch) {
     const kind = reminderMatch ? 'task' : saveItemMatch[1].toLowerCase();
@@ -589,6 +691,186 @@ async function handleRecordRequest(to, text) {
   return false;
 }
 
+function parseExpenseAmount(text) {
+  const match = String(text || '').match(/(₹|€|£|\$|rs\.?|inr|usd|eur|gbp)?\s*(\d[\d,]*(?:\.\d{1,2})?)(?:\s*(INR|USD|EUR|GBP))?/i);
+  if (!match) return null;
+  const amount = Number(match[2].replace(/,/g, ''));
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const currencyText = `${match[1] || ''} ${match[3] || ''}`.trim().toLowerCase();
+  const currencies = { '₹': 'INR', 'rs': 'INR', 'rs.': 'INR', inr: 'INR', '$': 'USD', usd: 'USD', '€': 'EUR', eur: 'EUR', '£': 'GBP', gbp: 'GBP' };
+  return { amount: Math.round(amount * 100) / 100, currency: currencies[currencyText] || null };
+}
+
+function formatExpenseAmount(amount, currency) {
+  const formatted = Number.isInteger(Number(amount)) ? String(Number(amount)) : Number(amount).toFixed(2);
+  return currency ? `${currency} ${formatted}` : formatted;
+}
+
+function expenseDescription(text) {
+  const match = String(text || '').match(/\b(?:on|for|at)\s+([\s\S]+)$/i);
+  return match ? match[1].replace(/[.!?]+$/, '').trim().slice(0, 300) : '';
+}
+
+function reminderDateHint(text) {
+  const match = String(text || '').match(/\b(?:today|tomorrow|on\s+\d{4}-\d{1,2}-\d{1,2}|on\s+\d{1,2}[/-]\d{1,2}[/-]\d{4}|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/i);
+  return match ? match[0] : '';
+}
+
+async function saveOwnerExpense(to, expense) {
+  try {
+    const saved = await records.createExpense({ ownerPhone: to, ...expense });
+    await safeSend(to, `Logged ${formatExpenseAmount(saved.amount, saved.currency)} for ${saved.description}. Reference: ${saved._id}`);
+  } catch (err) {
+    logger.warn({ err: err.name, code: err.code }, 'admin.expense_save_failed');
+    await safeSend(to, 'I could not save that expense. Please check the amount and try again.');
+  }
+}
+
+async function saveOwnerReminder(to, text, dueAt) {
+  try {
+    const reminder = await records.createReminder({ ownerPhone: to, text, dueAt });
+    const dueLabel = new Intl.DateTimeFormat('en-IN', {
+      timeZone: config.businessTz,
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(reminder.due_at);
+    await safeSend(to, `Reminder set for ${dueLabel}: ${reminder.text}. Reference: ${reminder._id}`);
+  } catch (err) {
+    logger.warn({ err: err.name, code: err.code }, 'admin.reminder_save_failed');
+    await safeSend(to, 'I could not save that reminder. Please provide a future date and time.');
+  }
+}
+
+async function sendOwnerExpenseSummary(to) {
+  try {
+    const expenses = await records.listExpenses(to, 4);
+    if (!expenses.length) return safeSend(to, 'No expenses are saved yet.');
+    const currencies = new Set(expenses.map((expense) => expense.currency || 'unspecified'));
+    const total = [...currencies].length === 1
+      ? `Total of listed records: ${formatExpenseAmount(expenses.reduce((sum, expense) => sum + expense.amount, 0), expenses[0].currency)}`
+      : 'Total of listed records: amounts use mixed or unspecified currencies.';
+    const lines = expenses.slice(0, 3).map((expense) => (
+      `${formatExpenseAmount(expense.amount, expense.currency)} — ${expense.description}`
+    ));
+    return safeSend(to, [`Recent expenses (up to 4): ${expenses.length}`, ...lines, total].join('\n'));
+  } catch (err) {
+    logger.warn({ err: err.name, code: err.code }, 'admin.expense_list_failed');
+    return safeSend(to, 'I could not read saved expenses right now. Please try again later.');
+  }
+}
+
+async function sendOwnerPendingSummary(to) {
+  try {
+    const [tasks, reminders, unanswered, pendingMessages] = await Promise.all([
+      records.listItems(to, 'task', 5),
+      records.listReminders(to, 5),
+      knowledge.listUnanswered(5),
+      messages.listPending(5),
+    ]);
+    const short = (value, limit) => redactSensitiveText(value || '').replace(/\s+/g, ' ').slice(0, limit);
+    const summarize = (items, format) => items.length
+      ? items.slice(0, 2).map(format).join('; ')
+      : 'none';
+    const unansweredSummary = unanswered.length
+      ? `${unanswered.length}${unanswered[0].masked_phone ? ` — ${unanswered[0].masked_phone}` : ''}${unanswered[0].message_text ? `: ${short(unanswered[0].message_text, 70)}` : ''}`
+      : 'none';
+    const messageSummary = pendingMessages.length
+      ? `${pendingMessages.length}${pendingMessages[0].id ? ` — ${pendingMessages[0].id}` : ''}${pendingMessages[0].message ? `: ${short(pendingMessages[0].message, 70)}` : ''}`
+      : 'none';
+    const reply = [
+      `Open tasks: ${summarize(tasks, (task) => `${task._id} ${short(task.text, 70)}`)}`,
+      `Reminders: ${summarize(reminders, (reminder) => `${reminder._id} ${short(reminder.text, 70)}`)}`,
+      `Unanswered chats: ${unansweredSummary}`,
+      `New messages: ${messageSummary}`,
+    ].join('\n');
+    return safeSend(to, reply);
+  } catch (err) {
+    logger.warn({ err: err.name, code: err.code }, 'admin.pending_summary_failed');
+    return safeSend(to, 'I could not read pending items right now. Please try again later.');
+  }
+}
+
+async function handleAdminRequest(to, text) {
+  const source = redactSensitiveText(text).trim();
+  if (/^how much did i spend this month\??$/i.test(source)) {
+    await safeSend(to, 'I can list your recent saved expenses with /expenses, but a month-to-date total is not available yet.');
+    return true;
+  }
+  if (/^(?:\/pending|\/summary|pending|summari[sz]e(?: my)? pending(?: items)?|what(?:'s| is) pending|any unanswered chats|unanswered chats)$/i.test(source)) {
+    await sendOwnerPendingSummary(to);
+    return true;
+  }
+  if (/^(?:\/expenses|expenses|show expenses|list expenses|my expenses|expense summary|how much did i spend(?: this month)?)\b/i.test(source)) {
+    await sendOwnerExpenseSummary(to);
+    return true;
+  }
+  if (/^(?:\/reminders|show reminders|list reminders|my reminders)$/i.test(source)) {
+    try {
+      const reminders = await records.listReminders(to, 5);
+      await safeSend(to, reminders.length
+        ? reminders.map((reminder) => `${reminder._id}: ${reminder.text} — ${new Intl.DateTimeFormat('en-IN', { timeZone: config.businessTz, dateStyle: 'medium', timeStyle: 'short' }).format(reminder.due_at)}`).join('\n')
+        : 'You have no pending reminders.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'admin.reminder_list_failed');
+      await safeSend(to, 'I could not read reminders right now. Please try again later.');
+    }
+    return true;
+  }
+
+  const reminderCancel = source.match(/^(?:cancel|delete)\s+reminder\s+([A-Z0-9][A-Z0-9-]{2,})$/i);
+  if (reminderCancel) {
+    await sessions.set(to, { step: 'admin_reminder_cancel_confirm', data: { id: reminderCancel[1] } });
+    await safeButtons(to, `Cancel reminder ${reminderCancel[1]}?`, [
+      { id: 'confirm', title: 'Confirm cancel' },
+      { id: 'cancel', title: 'Keep reminder' },
+    ]);
+    return true;
+  }
+
+  const reminderRequest = source.match(/^(?:please\s+)?remind me(?:\s+to)?\s+([\s\S]+)$/i);
+  if (reminderRequest) {
+    const reminderSource = reminderRequest[1].trim();
+    const dueAt = parseReminderDueAt(reminderSource);
+    const task = splitReminderTask(reminderSource);
+    if (dueAt && task) {
+      await saveOwnerReminder(to, task, dueAt);
+    } else if (task) {
+      await sessions.set(to, {
+        step: 'admin_reminder_time',
+        data: { text: task, dateHint: reminderDateHint(reminderSource) },
+      });
+      await safeSend(to, 'What date and time should I remind you? For example, tomorrow at 5pm.');
+    } else {
+      await sessions.set(to, {
+        step: 'admin_reminder_task',
+        data: dueAt ? { dueAt: dueAt.toISOString() } : { dateHint: reminderDateHint(reminderSource) },
+      });
+      await safeSend(to, 'What should I remind you about?');
+    }
+    return true;
+  }
+
+  if (/^(?:i\s+)?(?:spent|paid|bought|expense(?:d)?)\b/i.test(source)) {
+    const amount = parseExpenseAmount(source);
+    const description = expenseDescription(source);
+    if (!amount) {
+      await sessions.set(to, { step: 'admin_expense_amount', data: { description } });
+      await safeSend(to, 'What amount should I record for that expense?');
+    } else if (!description) {
+      await sessions.set(to, { step: 'admin_expense_description', data: amount });
+      await safeSend(to, `What was the ${formatExpenseAmount(amount.amount, amount.currency)} expense for?`);
+    } else {
+      await saveOwnerExpense(to, { ...amount, description, spentAt: new Date() });
+    }
+    return true;
+  }
+
+  if (/^(?:save|remember|add|create)(?:\s+this)?\s+(?:a\s+)?(?:note|task)\b|^(?:show|list)\s+(?:my\s+)?(?:notes|tasks)$/i.test(source)) {
+    return handleRecordRequest(to, source);
+  }
+  return false;
+}
+
 async function handleFreeform(to, text, options = {}) {
   if (await handleRecordRequest(to, text)) return 'record_request';
 
@@ -699,6 +981,24 @@ async function handleOwnerCommand(to, text) {
     const body = rows.map((row) => `ID: ${row._id}\nFrom: ${row.masked_phone}\nQuestion: ${String(row.message_text || '').slice(0, 300)}\nReason: ${row.reason}`).join('\n\n');
     return reliableText(to, `📥 *Questions awaiting approval*\n${body}\n\nApprove with: /approve <ID> | <answer in the desired customer language>`);
   }
+  if (cmd === '/pending' || cmd === '/summary') return sendOwnerPendingSummary(to);
+  if (cmd === '/expenses') return sendOwnerExpenseSummary(to);
+  if (cmd === '/tasks') return handleRecordRequest(to, 'show my tasks');
+  if (cmd === '/notes') return handleRecordRequest(to, 'show my notes');
+  if (cmd === '/reminders') return handleAdminRequest(to, 'show reminders');
+  if (cmd === '/expense') {
+    if (!arg) return reliableText(to, 'Usage: /expense <amount> on <description>');
+    return handleAdminRequest(to, `Spent ${arg}`);
+  }
+  if (cmd === '/remind') {
+    if (!arg) return reliableText(to, 'Usage: /remind <task> <date and time>');
+    return handleAdminRequest(to, `Remind me to ${arg}`);
+  }
+  if (cmd === '/reminder') {
+    const match = arg.match(/^(\S+)\s+(cancel|delete)$/i);
+    if (!match) return reliableText(to, 'Usage: /reminder <ID> cancel');
+    return handleAdminRequest(to, `cancel reminder ${match[1]}`);
+  }
   if (cmd === '/approve') {
     const match = text.match(/^\/approve\s+(\S+)\s*\|\s*([\s\S]+)$/i);
     if (!match) return reliableText(to, 'Usage: /approve <ID> | <approved answer>');
@@ -741,7 +1041,7 @@ async function handleOwnerCommand(to, text) {
     }
   }
   if (cmd === '/help' || cmd === '/commands') {
-    return reliableText(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/unanswered - review unclear questions\n/approve <ID> | <answer> - approve a saved answer\n/booking <ID> confirm|cancel - update a booking (cancel requires confirmation)\n/handled <id> - mark a message handled\n/delete <id> - request deletion (confirmation required)\n/resume <phone> - resume automated replies after handoff\n/help - this message');
+    return reliableText(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/pending - summarize tasks, reminders, unanswered chats, and new messages\n/expense <amount> on <description> - log an expense\n/expenses - list recent expenses\n/remind <task> <date and time> - set a reminder\n/reminders - list reminders\n/reminder <ID> cancel - cancel a reminder (confirmation required)\n/notes and /tasks - list saved notes or open tasks\n/unanswered - review unclear questions\n/approve <ID> | <answer> - approve a saved answer\n/booking <ID> confirm|cancel - update a booking (cancel requires confirmation)\n/handled <id> - mark a message handled\n/delete <id> - request deletion (confirmation required)\n/resume <phone> - resume automated replies after handoff\n/help - this message');
   }
   if (cmd === '/resume') {
     const phone = normalizePhone(arg);
@@ -771,7 +1071,12 @@ async function handleMessageInner(msg) {
     input.text = redactSensitiveText(input.text);
     let t = input.text.toLowerCase();
     const owner = isOwner(to);
-    if (!owner && input.type !== 'audio') await setCurrentUserText(to, input.text);
+    const recentMessages = mongo.isEnabled() ? await records.recentConversation(to, 8) : [];
+    const conversationContext = recentMessages.slice().reverse()
+      .map((row) => `${row.role === 'user' ? 'User' : 'Assistant'}: ${row.text}`)
+      .join('\n')
+      .slice(0, 2500);
+    if (input.type !== 'audio') await setCurrentUserText(to, input.text);
 
     if (isGroupMessage(msg) && config.groupMentionOnly && !isMentioned(msg)) {
       metrics.inc('groupSkips');
@@ -844,6 +1149,30 @@ ${translation.slice(0, 500)}`);
         metrics.inc('messagesHandled');
         return;
       }
+      if (owner) {
+        const receipt = await ai.extractReceiptFacts(media.buffer, media.mimeType || input.mimeType);
+        if (receipt?.isReceipt) {
+          if (!receipt.amount || !receipt.description) {
+            await safeSend(to, 'I found a receipt, but its amount or purchase description is unclear. Please send those details as text; I have not saved an expense.');
+          } else {
+            await sessions.set(to, {
+              step: 'admin_receipt_confirm',
+              data: {
+                amount: receipt.amount,
+                currency: receipt.currency,
+                description: receipt.description,
+                spentAt: receipt.spentAt ? receipt.spentAt.toISOString() : null,
+              },
+            });
+            await safeButtons(to, `Receipt details: ${formatExpenseAmount(receipt.amount, receipt.currency)} for ${receipt.description}${receipt.spentAt ? ` on ${receipt.spentAt.toISOString().slice(0, 10)}` : ''}. Save this expense?`, [
+              { id: 'confirm', title: 'Save expense' },
+              { id: 'cancel', title: 'Do not save' },
+            ]);
+          }
+          metrics.inc('messagesHandled');
+          return;
+        }
+      }
       const imageReply = await ai.generateImageReply(media.buffer, media.mimeType || input.mimeType, input.text, to);
       if (!imageReply) {
         await safeSend(to, 'I couldn’t read the key details clearly. Please send a clearer image or type the details.');
@@ -853,7 +1182,7 @@ ${translation.slice(0, 500)}`);
       metrics.inc('messagesHandled');
       return;
     }
-    if (!owner && input.type === 'audio') await setCurrentUserText(to, input.text);
+    if (input.type === 'audio') await setCurrentUserText(to, input.text);
     const understanding = nlu.analyze(input.text);
 
     // Privacy: allow users to delete their stored data.
@@ -878,6 +1207,12 @@ ${translation.slice(0, 500)}`);
         logEvent('owner_command', { from: maskPhone(to), command: t.split(/\s+/)[0] });
         return;
       }
+    }
+
+    if (owner && await handleAdminRequest(to, input.text)) {
+      metrics.inc('messagesHandled');
+      logEvent('handled', { from: maskPhone(to), intent: understanding.intent });
+      return;
     }
 
     const mediaOnly = ['image', 'video', 'document'].includes(input.type) && !input.text;
@@ -967,7 +1302,13 @@ Message ID: ${msg.id || '-'}
         await safeSend(to, C.text.help());
         break;
       default: {
-        const options = { away: !isWithinBusinessHours(), sentiment: understanding.sentiment, nlu: understanding };
+        const options = {
+          away: !isWithinBusinessHours(),
+          sentiment: understanding.sentiment,
+          nlu: understanding,
+          conversationContext,
+          adminMode: owner,
+        };
         outcome = await handleFreeform(to, input.text, options);
         const followupText = await ai.localizeText('Just checking in. Let me know if you still need help.', getCurrentUserText(to));
         await followup.schedule(to, followupText);
@@ -1023,6 +1364,87 @@ async function continueMessageFlow(to, s, input) {
   const d = s.data;
 
   switch (s.step) {
+    case 'admin_expense_amount': {
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That admin action is no longer available.');
+      }
+      const amount = parseExpenseAmount(text);
+      if (!amount) return safeSend(to, 'Please send a valid positive amount, such as 250 or INR 250.');
+      if (!d.description) {
+        await sessions.set(to, { step: 'admin_expense_description', data: amount });
+        return safeSend(to, `What was the ${formatExpenseAmount(amount.amount, amount.currency)} expense for?`);
+      }
+      await sessions.clear(to);
+      return saveOwnerExpense(to, { ...amount, description: d.description, spentAt: new Date() });
+    }
+
+    case 'admin_expense_description':
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That admin action is no longer available.');
+      }
+      if (text.length < 2) return safeSend(to, 'What was the expense for?');
+      await sessions.clear(to);
+      return saveOwnerExpense(to, { ...d, description: text, spentAt: new Date() });
+
+    case 'admin_reminder_time': {
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That admin action is no longer available.');
+      }
+      const dueAt = parseReminderDueAt(`${d.dateHint || ''} ${text}`);
+      if (!dueAt) return safeSend(to, 'Please include a future date and time, such as tomorrow at 5pm.');
+      await sessions.clear(to);
+      return saveOwnerReminder(to, d.text, dueAt);
+    }
+
+    case 'admin_reminder_task': {
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That admin action is no longer available.');
+      }
+      const task = splitReminderTask(text);
+      if (!task) return safeSend(to, 'What should I remind you about?');
+      const dueAt = d.dueAt ? new Date(d.dueAt) : parseReminderDueAt(`${d.dateHint || ''} ${text}`);
+      if (dueAt && dueAt.getTime() > Date.now()) {
+        await sessions.clear(to);
+        return saveOwnerReminder(to, task, dueAt);
+      }
+      await sessions.set(to, { step: 'admin_reminder_time', data: { text: task, dateHint: reminderDateHint(text) || d.dateHint || '' } });
+      return safeSend(to, 'What date and time should I remind you? For example, tomorrow at 5pm.');
+    }
+
+    case 'admin_reminder_cancel_confirm':
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That admin action is no longer available.');
+      }
+      if (input.id === 'confirm' || /^(yes|y|confirm|cancel)$/i.test(text)) {
+        const cancelled = await records.cancelReminder(to, d.id);
+        await sessions.clear(to);
+        return safeSend(to, cancelled ? `Reminder ${d.id} cancelled.` : 'That reminder is not pending, so nothing was changed.');
+      }
+      if (/^(no|n|keep)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'The reminder was not changed.');
+
+    case 'admin_receipt_confirm':
+      if (!isOwner(to)) {
+        await sessions.clear(to);
+        return safeSend(to, 'That admin action is no longer available.');
+      }
+      if (input.id === 'confirm' || /^(yes|y|confirm|save)$/i.test(text)) {
+        await sessions.clear(to);
+        return saveOwnerExpense(to, {
+          amount: d.amount,
+          currency: d.currency,
+          description: d.description,
+          spentAt: d.spentAt ? new Date(d.spentAt) : null,
+        });
+      }
+      if (/^(no|n|keep|cancel|do not save)$/i.test(text)) await sessions.clear(to);
+      return safeSend(to, 'The receipt was not saved as an expense.');
+
     case 'name':
       if (text.length < 2) return safeSend(to, 'Please provide your name.');
       if (text.length > MAX_NAME_LEN) return safeSend(to, `Please keep your name under ${MAX_NAME_LEN} characters.`);

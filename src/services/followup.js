@@ -10,6 +10,7 @@ const timers = new Map();
 let scheduler = null;
 let running = false;
 const MAX_ATTEMPTS = 5;
+const MAX_REMINDER_ATTEMPTS = 5;
 
 function fallbackStore(phone, payload) {
   if (db.getMode() === 'sqlite') db.kvSet('followups', phone, payload, config.followupDelayMs + 24 * 60 * 60 * 1000);
@@ -105,9 +106,61 @@ async function drainMongo() {
       { status: 'processing', processing_at: { $lte: new Date(Date.now() - 120000) } },
       { $set: { status: 'pending', due_at: new Date(), updated_at: new Date() }, $unset: { processing_at: '' } },
     );
+    await drainAdminReminders();
   } finally {
     running = false;
   }
+}
+
+async function drainAdminReminders() {
+  const collection = await mongo.collection('admin_reminders');
+  const now = new Date();
+  const due = await collection.find({ status: 'pending', due_at: { $lte: now } })
+    .sort({ due_at: 1 })
+    .limit(10)
+    .toArray();
+  for (const reminder of due) {
+    const claimed = await collection.updateOne(
+      { _id: reminder._id, status: 'pending', due_at: { $lte: new Date() } },
+      { $set: { status: 'processing', processing_at: new Date(), updated_at: new Date() } },
+    );
+    if (!claimed.modifiedCount) continue;
+    try {
+      const result = await wa.sendFollowUp(reminder.owner_phone, `⏰ Reminder: ${reminder.text}`);
+      if (!result.ok) throw Object.assign(new Error('WhatsApp reminder delivery failed'), { code: result.status || result.error || 'send_failed' });
+      await collection.updateOne(
+        { _id: reminder._id, status: 'processing' },
+        { $set: { status: 'delivered', delivered_at: new Date(), updated_at: new Date() }, $unset: { processing_at: '' } },
+      );
+      try {
+        await records.recordConversation(reminder.owner_phone, 'assistant', `Reminder: ${reminder.text}`);
+      } catch (err) {
+        logger.error({ err: err.name, code: err.code }, 'conversation.persist_failed');
+      }
+      logger.info({ id: reminder._id }, 'reminder.sent');
+    } catch (err) {
+      const attempts = Number(reminder.attempts || 0) + 1;
+      const dead = attempts >= MAX_REMINDER_ATTEMPTS;
+      await collection.updateOne(
+        { _id: reminder._id, status: 'processing' },
+        {
+          $set: {
+            status: dead ? 'dead' : 'pending',
+            attempts,
+            due_at: new Date(Date.now() + Math.min(300000, 30000 * (2 ** attempts))),
+            last_error: `${err.name || 'Error'}${err.code ? ` (${err.code})` : ''}`.slice(0, 300),
+            updated_at: new Date(),
+          },
+          $unset: { processing_at: '' },
+        },
+      );
+      logger.warn({ id: reminder._id, attempts, dead, err: err.name, code: err.code }, 'reminder.failed');
+    }
+  }
+  await collection.updateMany(
+    { status: 'processing', processing_at: { $lte: new Date(Date.now() - 120000) } },
+    { $set: { status: 'pending', due_at: new Date(), updated_at: new Date() }, $unset: { processing_at: '' } },
+  );
 }
 
 function start() {
@@ -155,4 +208,4 @@ async function stop() {
   while (running) await new Promise((resolve) => setTimeout(resolve, 25));
 }
 
-module.exports = { schedule, cancel, restore, start, clearAll, stop, _test: { timers, drainMongo } };
+module.exports = { schedule, cancel, restore, start, clearAll, stop, _test: { timers, drainMongo, drainAdminReminders } };

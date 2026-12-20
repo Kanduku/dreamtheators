@@ -90,6 +90,18 @@ async function listRecent(limit = 10) {
   }
 }
 
+async function listPending(limit = 10) {
+  if (mongo.isEnabled()) {
+    const collection = await mongo.collection('messages');
+    const rows = await collection.find({ status: { $ne: 'handled' } })
+      .sort({ createdAt: -1 })
+      .limit(Math.max(1, Number(limit) || 10))
+      .toArray();
+    return rows.map(({ _id, ...record }) => ({ ...record, id: _id, from: record.phone || record.from }));
+  }
+  return (await listRecent(100)).filter((record) => record.status !== 'handled').slice(0, Math.max(1, Number(limit) || 10));
+}
+
 async function getById(id) {
   if (mongo.isEnabled()) {
     const record = await (await mongo.collection('messages')).findOne({ _id: id });
@@ -134,4 +146,4 @@ async function deleteForPhone(phone) {
   return 0;
 }
 
-module.exports = { saveMessage, listRecent, getById, markHandled, deleteById, deleteForPhone };
+module.exports = { saveMessage, listRecent, listPending, getById, markHandled, deleteById, deleteForPhone };

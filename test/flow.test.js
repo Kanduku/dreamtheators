@@ -16,6 +16,8 @@ const metrics = require('../src/services/metrics');
 const ai = require('../src/services/ai');
 const followup = require('../src/services/followup');
 const records = require('../src/services/records');
+const knowledge = require('../src/services/knowledge');
+const messages = require('../src/services/messages');
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'pbot-'));
@@ -49,6 +51,8 @@ beforeEach(() => {
   orig.markRead = wa.markRead;
   orig.callApi = wa.callApi;
   orig.generateReply = ai.generateReply;
+  orig.mongoUri = config.mongoUri;
+  config.mongoUri = '';
 
   wa.text = async (to, body) => { calls.push({ type: 'text', to, body }); return { ok: true }; };
   wa.list = async (to, opts) => { calls.push({ type: 'list', to, opts }); return { ok: true }; };
@@ -65,6 +69,7 @@ afterEach(() => {
   wa.markRead = orig.markRead;
   wa.callApi = orig.callApi;
   ai.generateReply = orig.generateReply;
+  config.mongoUri = orig.mongoUri;
   followup.clearAll();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
@@ -86,6 +91,142 @@ test('menu intent sends a list and marks read', async () => {
   assert.ok(list);
   assert.equal(list.to, USER);
   assert.match(list.opts.body, /Personal Assistant/i);
+});
+
+test('owner-only expense logging persists complete details and asks for missing details', async () => {
+  const originalCreateExpense = records.createExpense;
+  const saved = [];
+  records.createExpense = async (expense) => {
+    saved.push(expense);
+    return { ...expense, _id: `EXP-${saved.length}` };
+  };
+  try {
+    await bot.handleMessage(msg(config.ownerPhone, 'Spent 250 on tea and snacks', 'wamid.expense1'));
+    assert.equal(saved.length, 1);
+    assert.deepEqual(
+      { amount: saved[0].amount, currency: saved[0].currency, description: saved[0].description },
+      { amount: 250, currency: null, description: 'tea and snacks' },
+    );
+    assert.match(calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone).pop().body, /Logged 250 for tea and snacks/);
+    await bot.handleMessage(msg(config.ownerPhone, 'How much did I spend this month?', 'wamid.expense-month'));
+    assert.match(calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone).pop().body, /month-to-date total is not available yet/i);
+
+    await bot.handleMessage(msg(config.ownerPhone, 'Spent on coffee', 'wamid.expense2'));
+    assert.match(calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone).pop().body, /What amount/);
+    await bot.handleMessage(msg(config.ownerPhone, '75', 'wamid.expense3'));
+    assert.equal(saved.length, 2);
+    assert.equal(saved[1].amount, 75);
+    assert.equal(saved[1].description, 'coffee');
+    await bot.handleMessage(msg(config.ownerPhone, 'Spent 125', 'wamid.expense4'));
+    assert.match(calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone).pop().body, /What was the 125 expense for/);
+    await bot.handleMessage(msg(config.ownerPhone, 'coffee', 'wamid.expense5'));
+    assert.equal(saved.length, 3);
+    assert.equal(saved[2].amount, 125);
+    assert.equal(saved[2].description, 'coffee');
+
+    await bot.handleMessage(msg(USER, 'Spent 500 on lunch', 'wamid.expense-customer'));
+    assert.equal(saved.length, 3, 'customer messages must not invoke owner expense storage');
+  } finally {
+    records.createExpense = originalCreateExpense;
+  }
+});
+
+test('owner reminders require a future time and cancellation confirmation', async () => {
+  const originalCreateReminder = records.createReminder;
+  const originalCancelReminder = records.cancelReminder;
+  let created;
+  let cancellations = 0;
+  records.createReminder = async (reminder) => {
+    created = reminder;
+    return { ...reminder, _id: 'REM-123' };
+  };
+  records.cancelReminder = async (_phone, id) => {
+    assert.equal(id, 'REM-123');
+    cancellations += 1;
+    return true;
+  };
+  try {
+    await bot.handleMessage(msg(config.ownerPhone, 'Remind me to call Sam tomorrow at 5pm', 'wamid.reminder1'));
+    assert.equal(created.text, 'call Sam');
+    assert.ok(created.dueAt instanceof Date);
+    assert.ok(created.dueAt.getTime() > Date.now());
+    assert.ok(calls.some((call) => call.type === 'text' && call.to === config.ownerPhone && /Reminder set/.test(call.body)));
+
+    await bot.handleMessage(msg(config.ownerPhone, 'cancel reminder REM-123', 'wamid.reminder2'));
+    assert.equal(cancellations, 0);
+    assert.ok(calls.some((call) => call.type === 'buttons' && /Cancel reminder REM-123/.test(call.body)));
+    await bot.handleMessage(interactive(config.ownerPhone, 'confirm', 'Confirm cancel', 'wamid.reminder3'));
+    assert.equal(cancellations, 1);
+  } finally {
+    records.createReminder = originalCreateReminder;
+    records.cancelReminder = originalCancelReminder;
+  }
+});
+
+test('owner pending summary reads owner tasks and global unanswered/new-message counts', async () => {
+  const originals = {
+    listItems: records.listItems,
+    listReminders: records.listReminders,
+    listUnanswered: knowledge.listUnanswered,
+    listPending: messages.listPending,
+  };
+  records.listItems = async () => [{ _id: 'TASK-123', text: 'Send invoice' }];
+  records.listReminders = async () => [{ _id: 'REM-123', text: 'Call Sam' }];
+  knowledge.listUnanswered = async () => [{ _id: 'Q-1' }, { _id: 'Q-2' }];
+  messages.listPending = async () => [{ id: 'MSG-1' }];
+  try {
+    await bot.handleMessage(msg(config.ownerPhone, '/pending', 'wamid.pending-summary'));
+    const reply = calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone).pop();
+    assert.match(reply.body, /TASK-123 Send invoice/);
+    assert.match(reply.body, /REM-123 Call Sam/);
+    assert.match(reply.body, /Unanswered chats: 2/);
+    assert.match(reply.body, /New messages: 1/);
+  } finally {
+    records.listItems = originals.listItems;
+    records.listReminders = originals.listReminders;
+    knowledge.listUnanswered = originals.listUnanswered;
+    messages.listPending = originals.listPending;
+  }
+});
+
+test('owner receipt images are persisted only after explicit confirmation', async () => {
+  const originalDownload = wa.downloadMedia;
+  const originalExtractReceipt = ai.extractReceiptFacts;
+  const originalCreateExpense = records.createExpense;
+  const originalApiKey = config.geminiApiKey;
+  const saved = [];
+  wa.downloadMedia = async () => ({ ok: true, buffer: Buffer.from('receipt'), mimeType: 'image/jpeg' });
+  ai.extractReceiptFacts = async () => ({
+    isReceipt: true,
+    amount: 500,
+    currency: 'INR',
+    description: 'Cafe purchase',
+    spentAt: new Date('2025-03-10T00:00:00.000Z'),
+  });
+  records.createExpense = async (expense) => {
+    saved.push(expense);
+    return { ...expense, _id: 'EXP-RECEIPT' };
+  };
+  config.geminiApiKey = 'test-key';
+  try {
+    await bot.handleMessage({
+      from: config.ownerPhone,
+      id: 'wamid.receipt1',
+      type: 'image',
+      image: { id: 'receipt-media', mime_type: 'image/jpeg' },
+    });
+    assert.equal(saved.length, 0);
+    assert.ok(calls.some((call) => call.type === 'buttons' && /Save this expense/.test(call.body)));
+    await bot.handleMessage(interactive(config.ownerPhone, 'confirm', 'Save expense', 'wamid.receipt2'));
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].amount, 500);
+    assert.equal(saved[0].description, 'Cafe purchase');
+  } finally {
+    wa.downloadMedia = originalDownload;
+    ai.extractReceiptFacts = originalExtractReceipt;
+    records.createExpense = originalCreateExpense;
+    config.geminiApiKey = originalApiKey;
+  }
 });
 
 test('menu selections return their matching content without exposing profile placeholders', async () => {
