@@ -1,6 +1,7 @@
 const config = require('../config');
 const metrics = require('./metrics');
 const db = require('./db');
+const ai = require('./ai');
 
 const MAX_ATTEMPTS = 3;
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
@@ -90,18 +91,19 @@ function chunk(body, max = 3800) {
 }
 
 async function text(to, body) {
+  const englishBody = await ai.ensureEnglishText(body);
   const results = [];
-  for (const part of chunk(body)) {
+  for (const part of chunk(englishBody)) {
     results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }, { retryNetwork: false, kind: 'text' }));
   }
   return { ok: results.every((result) => result.ok), results, waMessageIds: results.map((r) => r.waMessageId).filter(Boolean) };
 }
 
-async function template(to, name = 'hello_world', languageCode = 'en_US') {
+async function template(to, name = config.templateName) {
   return callApi({
     to,
     type: 'template',
-    template: { name, language: { code: languageCode } },
+    template: { name, language: { code: config.templateLang } },
   }, { retryNetwork: false, kind: 'template' });
 }
 
@@ -147,37 +149,54 @@ async function downloadMedia(mediaId) {
 }
 
 /** Up to 3 quick-reply buttons. Titles max 20 chars. */
-const buttons = (to, body, list) => callApi({
-  to,
-  type: 'interactive',
-  interactive: {
-    type: 'button',
-    body: { text: body },
-    action: { buttons: list.map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title.slice(0, 20) } })) },
-  },
-}, { retryNetwork: false, kind: 'buttons' });
+async function buttons(to, body, entries) {
+  const englishBody = await ai.ensureEnglishText(body);
+  const englishEntries = await Promise.all(entries.map(async (entry) => ({
+    ...entry,
+    title: (await ai.ensureEnglishText(entry.title, 'Option')).slice(0, 20),
+  })));
+  return callApi({
+    to,
+    type: 'interactive',
+    interactive: {
+      type: 'button',
+      body: { text: englishBody },
+      action: { buttons: englishEntries.map((entry) => ({ type: 'reply', reply: { id: entry.id, title: entry.title } })) },
+    },
+  }, { retryNetwork: false, kind: 'buttons' });
+}
 
 /** List message, up to 10 rows. Row title max 24 chars. */
-const list = (to, { header, body, footer, button, title, rows }) => callApi({
-  to,
-  type: 'interactive',
-  interactive: {
-    type: 'list',
-    ...(header && { header: { type: 'text', text: header } }),
-    body: { text: body },
-    ...(footer && { footer: { text: footer } }),
-    action: {
-      button: button.slice(0, 20),
-      sections: [{
-        title: (title || 'Options').slice(0, 24),
-        rows: rows.map((r) => ({
-          id: r.id,
-          title: r.title.slice(0, 24),
-          ...(r.description && { description: r.description.slice(0, 72) }),
-        })),
-      }],
+async function list(to, { header, body, footer, button, title, rows }) {
+  const [englishHeader, englishBody, englishFooter, englishButton, englishTitle] = await Promise.all([
+    header ? ai.ensureEnglishText(header, 'Information') : null,
+    ai.ensureEnglishText(body),
+    footer ? ai.ensureEnglishText(footer, 'How can I help?') : null,
+    ai.ensureEnglishText(button, 'Options'),
+    ai.ensureEnglishText(title || 'Options', 'Options'),
+  ]);
+  const englishRows = await Promise.all(rows.map(async (row) => ({
+    id: row.id,
+    title: (await ai.ensureEnglishText(row.title, 'Option')).slice(0, 24),
+    ...(row.description && { description: (await ai.ensureEnglishText(row.description, 'Details available on request.')).slice(0, 72) }),
+  })));
+  return callApi({
+    to,
+    type: 'interactive',
+    interactive: {
+      type: 'list',
+      ...(englishHeader && { header: { type: 'text', text: englishHeader } }),
+      body: { text: englishBody },
+      ...(englishFooter && { footer: { text: englishFooter } }),
+      action: {
+        button: englishButton.slice(0, 20),
+        sections: [{
+          title: englishTitle.slice(0, 24),
+          rows: englishRows,
+        }],
+      },
     },
-  },
-}, { retryNetwork: false, kind: 'list' });
+  }, { retryNetwork: false, kind: 'list' });
+}
 
 module.exports = { text, template, buttons, list, markRead, callApi, downloadMedia };

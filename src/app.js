@@ -10,14 +10,6 @@ try { helmet = require('helmet'); } catch { /* optional */ }
 let pinoHttp = null;
 try { pinoHttp = require('pino-http'); } catch { /* optional */ }
 
-function isHealthAuthorized(req) {
-  if (!config.healthToken) return !config.isProduction; // public in dev; minimal in prod unless token is set
-  const auth = String(req.get('authorization') || '');
-  const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
-  const token = bearer || String(req.query.token || '');
-  return Boolean(token) && token === config.healthToken;
-}
-
 function createApp() {
   const app = express();
   app.disable('x-powered-by');
@@ -34,8 +26,8 @@ function createApp() {
   app.use(express.json({ limit: '256kb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
   app.get('/', (_req, res) => res.send('Personal WhatsApp bot is running.'));
-  app.get('/health', (req, res) => {
-    const detailed = isHealthAuthorized(req);
+  app.get('/health', (_req, res) => {
+    const detailed = !config.isProduction;
     const body = { status: 'ok', uptime: Math.round(process.uptime()), version: config.version };
     if (detailed) {
       body.config = {
@@ -44,12 +36,10 @@ function createApp() {
         phoneNumberId: Boolean(config.phoneNumberId),
         appSecret: Boolean(config.appSecret),
         ownerPhone: Boolean(config.ownerPhone),
-        messageWebhookUrl: Boolean(config.messageWebhookUrl),
         storage: db.getMode(),
         messageRetentionDays: config.messageRetentionDays,
         geminiModel: config.geminiModel,
         aiTemperature: config.aiTemperature,
-        replyLanguageMode: config.replyLanguageMode,
         sentryEnabled: Boolean(config.sentryDsn),
         redisEnabled: Boolean(config.redisUrl),
       };

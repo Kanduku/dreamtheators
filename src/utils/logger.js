@@ -1,5 +1,6 @@
 let pino = null;
 try { pino = require('pino'); } catch { /* optional */ }
+const config = require('../config');
 
 const SENSITIVE = /token|secret|password|authorization|api[_-]?key|cookie/i;
 const PHONE = /\b\d{8,15}\b/g;
@@ -21,7 +22,7 @@ function redactValue(value, key = '') {
 }
 
 function makeLogger() {
-  const level = process.env.LOG_LEVEL || (process.env.NODE_ENV === 'test' ? 'silent' : 'info');
+  const level = config.logLevel;
   if (pino) {
     return pino({
       level,

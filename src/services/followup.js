@@ -1,6 +1,6 @@
 /**
  * Follow-up scheduler.
- * - Redis/BullMQ: delayed job (shared across instances) when REDIS_URL is set.
+ * - Redis/BullMQ: optional delayed-job path when enabled by the deployment.
  * - SQLite/JSON fallback: in-memory timers restored from durable store.
  */
 const config = require('../config');

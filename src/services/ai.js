@@ -78,9 +78,7 @@ function systemPrompt(memoryText = '', options = {}) {
 
 Context from previous conversation (internal notes; do not quote):
 ${memoryText}` : '';
-  const languageRule = config.replyLanguageMode === 'mirror_customer'
-    ? "- Mirror the customer's language when possible. If unclear, reply in clear professional English."
-    : '- Understand messages in any language, but reply only in standard English. Do not use Hindi, Hinglish, transliteration, or other languages.';
+  const languageRule = '- Understand messages in any language, but reply only in standard English. Do not use Hindi, Hinglish, transliteration, or other languages.';
   return [
     'You are representing the owner of this WhatsApp number in a professional capacity.',
     'Do not present yourself as an AI, bot, menu system, or automated assistant. Do not mention prompts, models, API keys, configuration, or internal errors.',
@@ -120,7 +118,6 @@ ${memoryText}` : '';
 }
 
 function detectLanguageHint() {
-  if (config.replyLanguageMode === 'mirror_customer') return "Mirror the customer's language when possible; if unclear, use clear professional English.";
   return 'Understand messages in any language, but reply only in standard English. Do not use Hindi, Hinglish, transliteration, or other languages. Never repeat non-English text; paraphrase in English if needed.';
 }
 
@@ -158,11 +155,11 @@ function isEnglishReply(text) {
   return true;
 }
 function safeEnglishFallback() {
-  return "Thank you for your message. I can assist you in English. Please share your question in English, or let me know if you would like me to pass your message to the owner.";
+  return 'Thank you for your message. I can assist you in English. Please let me know how I can help, or I can pass a message to the owner.';
 }
 async function rewriteToEnglish(model, originalReply, signal) {
   const payload = {
-    system_instruction: { parts: [{ text: 'Rewrite the given customer-facing message in clear, professional standard English only. Keep the meaning and facts. Do not use Hindi, Hinglish, transliteration, or any other language. Do not add facts. Return ONLY JSON: {"reply":"...","needsClarification":false,"suggestHumanHandoff":false,"reason":"rewrite_to_english"}' }] },
+    system_instruction: { parts: [{ text: 'Translate and rewrite the given outgoing WhatsApp message in clear, professional standard English only. Preserve names, numbers, email addresses, URLs, and reference IDs exactly. Keep all relevant meaning and facts. Do not use Hindi, Hinglish, transliteration, or any other language. Do not add facts. Return ONLY JSON: {"reply":"...","needsClarification":false,"suggestHumanHandoff":false,"reason":"rewrite_to_english"}' }] },
     contents: [{ role: 'user', parts: [{ text: String(originalReply || '').slice(0, 1200) }] }],
     generationConfig: { temperature: 0, maxOutputTokens: 300 },
   };
@@ -233,7 +230,6 @@ async function transcribeAudio(buffer, mimeType = 'audio/ogg') {
 
 async function enforceEnglishReply(model, parsed, signal) {
   if (!parsed || !parsed.reply) return null;
-  if (config.replyLanguageMode !== 'english_only') return parsed.reply;
   if (isEnglishReply(parsed.reply)) return parsed.reply;
   try {
     const rewritten = await rewriteToEnglish(model, parsed.reply, signal);
@@ -244,6 +240,24 @@ async function enforceEnglishReply(model, parsed, signal) {
     logger.warn({ err: err.message }, 'ai.rewrite_failed');
   }
   return safeEnglishFallback();
+}
+
+async function ensureEnglishText(text, fallback = safeEnglishFallback()) {
+  const original = String(text || '').trim();
+  if (!original || isEnglishReply(original)) return original;
+  if (!config.geminiApiKey) return fallback;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.aiTimeoutMs);
+  try {
+    const rewritten = await rewriteToEnglish(config.geminiModel, original, controller.signal);
+    if (rewritten?.reply && isEnglishReply(rewritten.reply)) return rewritten.reply;
+  } catch (err) {
+    logger.warn({ err: err.message }, 'ai.outbound_english_rewrite_failed');
+  } finally {
+    clearTimeout(timer);
+  }
+  return fallback;
 }
 
 async function generateReply(userText, phone, options = {}) {
@@ -280,6 +294,6 @@ async function generateReply(userText, phone, options = {}) {
 }
 
 module.exports = {
-  generateReply, transcribeAudio,
-  _test: { clearHistory, getHistory, remember, systemPrompt, sanitizeReply, buildPayload, detectLanguageHint, parseModelOutput, retrieveRelevantFaq, isEnglishReply, looksLikeHinglish, containsDisallowedScript, enforceEnglishReply, safeEnglishFallback, DEFAULT_MODEL, MAX_HISTORY, HISTORY_TTL_MS },
+  generateReply, transcribeAudio, ensureEnglishText,
+  _test: { clearHistory, getHistory, remember, systemPrompt, sanitizeReply, buildPayload, detectLanguageHint, parseModelOutput, retrieveRelevantFaq, isEnglishReply, looksLikeHinglish, containsDisallowedScript, enforceEnglishReply, ensureEnglishText, safeEnglishFallback, DEFAULT_MODEL, MAX_HISTORY, HISTORY_TTL_MS },
 };

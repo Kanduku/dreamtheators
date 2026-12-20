@@ -7,7 +7,7 @@ Node.js + Express WhatsApp Cloud API chatbot for a personal WhatsApp number. Whe
 - share your **Contact** details and socials
 - collect a **"Leave a message"** note (name + contact + message) and notify you on WhatsApp
 
-Everything the bot says is driven by one file: `src/data/content.js`.
+Profile details are loaded from `bot.config.json`; approved FAQ answers are in `src/data/faq.js`.
 
 ```
 src/
@@ -21,7 +21,8 @@ src/
   services/messages.js  saves message submissions
   services/sessions.js  small persisted session store (30 min TTL)
   services/metrics.js   in-memory counters
-  data/content.js     YOUR profile, links, projects, wording (edit here)
+  data/content.js     profile/content builder
+bot.config.json       YOUR profile, links, projects (edit here)
   utils/format.js     helpers (log masking)
 test/*.test.js        npm test
 .github/workflows/ci.yml  CI (lint + test + secret scan)
@@ -51,10 +52,11 @@ Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 
 **Render (free):** push this folder to GitHub → New → Web Service (or Blueprint, it reads `render.yaml`) → set the env vars → deploy.
 
-Required env vars: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`.
-Optional: `GRAPH_VERSION`, `OWNER_PHONE`, `DATA_DIR`, `MESSAGE_WEBHOOK_URL`, `DEFAULT_COUNTRY_CODE`, `HEALTH_TOKEN`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `AI_TIMEOUT_MS`, `AI_ENABLED`.
+Required for WhatsApp: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`.
+Required for AI-generated replies: `GEMINI_API_KEY`.
+The app's supported `.env` settings are listed in `.env.example`. Render's `PORT` and `NODE_ENV` are platform/runtime settings; configure secrets in the Render dashboard, not in the committed repository.
 
-In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start if any required var is missing. Set `STRICT_CONFIG=false` only as a temporary override.
+In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start if any required WhatsApp variable is missing.
 
 ## 4. Connect the webhook
 
@@ -65,23 +67,23 @@ In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start 
 
 ## 5. Make it yours (important)
 
-Edit `src/data/content.js` and replace the placeholders with your real info:
+Edit `bot.config.json` and replace the placeholders with your real info:
 
 - `ownerName`, `about`, `role`, `location`, `availability`
 - `contact` (email / phone / website)
 - `socials` and `projects`
 
-This is the only file you need to change to personalize the bot. The server logs a warning on startup if placeholders are still present.
+This is the profile configuration file; `.env` is reserved for the nine settings listed in `.env.example`. The server logs a warning on startup if profile placeholders are still present.
 
 ## Conversational replies (Gemini only, professional)
 
 The bot replies in a **warm, clear, professional voice**. Only real actions stay deterministic: the `menu` button/list, the "leave a message" flow, owner commands, and cancel. Other free-form messages are answered conversationally by **Google Gemini only**.
 
 What it does:
-- Uses **one configured Gemini model** (`GEMINI_MODEL`) consistently (no multi-model fanout). Default: `gemini-2.0-flash` (set this deliberately to the strongest stable model available to your account).
-- Low-temperature, grounded replies (`AI_TEMPERATURE=0.2` default) + approved FAQ/profile facts from `src/data/content.js` and `src/data/faq.js`.
+- Uses the fixed `gemini-3.5-flash` model consistently (no environment-based model selection or multi-model fanout).
+- Low-temperature, grounded replies + approved FAQ/profile facts from `bot.config.json` and `src/data/faq.js`.
 - Structured model output (JSON with `reply` + internal flags) validated in code; actions (message save, confirmations, notifications) remain code-controlled.
-- English-only by default (`REPLY_LANGUAGE_MODE=english_only`); set `REPLY_LANGUAGE_MODE=mirror_customer` to mirror customer language when you want that behavior.
+- English-only replies are enforced across text and interactive WhatsApp messages. If a message contains detected non-English text, the bot attempts to rewrite it in English; if that fails, it sends a fixed English fallback.
 - Keeps short conversation memory (14 messages, 1 hour) + a compact per-user summary stored durably.
 - Handles **voice notes** (Gemini transcription) and replies professionally.
 - Human handoff on urgent requests; business-hours awareness; gentle follow-ups (24h window respected).
@@ -89,16 +91,9 @@ What it does:
 - Group-safe (mention-only by default).
 - Privacy controls: `privacy` notice and `delete my data`.
 
-```bash
-GEMINI_API_KEY=<your-gemini-key>
-GEMINI_MODEL=gemini-2.0-flash   # choose a stable model available to your account
-AI_TEMPERATURE=0.2
-REPLY_LANGUAGE_MODE=english_only
-AI_TIMEOUT_MS=15000
-AI_ENABLED=true
-```
+Set only `GEMINI_API_KEY` for AI replies. The model, temperature, language policy, and timeouts are fixed in the application configuration.
 
-Personalize identity/approved facts in `.env` (`OWNER_*`, projects) and extend `src/data/faq.js` for services/pricing/policies. If the answer is not in approved info, the bot should say so and offer to pass the question to the owner.
+Personalize identity/approved facts in `bot.config.json` and extend `src/data/faq.js` for services/pricing/policies. If the answer is not in approved info, the bot should say so and offer to pass the question to the owner.
 
 Prompt evaluation: see `docs/prompt-eval.md` and `promptfooconfig.yaml` (Promptfoo).
 ## How messages are stored
@@ -106,10 +101,10 @@ Prompt evaluation: see `docs/prompt-eval.md` and `promptfooconfig.yaml` (Promptf
 When someone uses **Leave a message**, the bot:
 
 - collects name, optional contact (email/phone, or `skip`), and the message
-- saves the submission to `DATA_DIR/messages.jsonl` (and to `MESSAGE_WEBHOOK_URL` if set)
+- saves the submission under `DATA_DIR`
 - sends you a WhatsApp alert (if `OWNER_PHONE` is set and different from the sender)
 
-On Render's free tier the local disk is wiped on redeploy, so set `MESSAGE_WEBHOOK_URL` to mirror messages to an external store (Make/n8n/Google Sheets/database webhook).
+On Render's free tier the local disk is wiped on redeploy. Use a persistent disk/production storage plan if submissions must survive redeploys.
 
 ## Owner commands
 
@@ -121,7 +116,7 @@ From the configured `OWNER_PHONE`, send these WhatsApp messages:
 
 ## Health & ops
 
-`GET /health` returns basic status. For detailed config flags + counters, set `HEALTH_TOKEN` and call with `Authorization: Bearer <token>` (or `?token=`). In non-production mode details are shown without a token.
+`GET /health` returns basic status. Detailed config flags and counters are shown only outside production.
 
 The bot includes: per-sender rate limiting (no silent drops), webhook signature verification, duplicate-message dedupe, structured logs (no message bodies/PII beyond masked phones), and counters (`messagesIn`, `messagesHandled`, `messages`, `messageFlowCompleted`, `messageFlowAbandoned`, `rateLimited`, `deliveryFailures`, `apiFailures`, `aiReplies`, `aiFailures`).
 
@@ -139,15 +134,15 @@ npm run send-template
 
 - The bot can only send free-form replies within 24 hours of the user's last message; to message first you need approved templates.
 - Conversation state is in memory / a small local file (30-minute timeout).
-- `DEFAULT_COUNTRY_CODE` defaults to `91` (India) for 10-digit numbers; change it if needed.
+- Ten-digit local phone numbers use India’s country code (`91`).
 
 
 ## Durable storage & reliability
 
 - **Safe ACK:** incoming webhooks are signature/payload-validated, deduped, and enqueued/persisted before returning `200`. If enqueue/persist fails, the webhook returns `503` so Meta can retry (no silent loss on restart).
-- **Durable queue + retries + DLQ:** inbound messages are processed with retries/backoff. With `REDIS_URL`, BullMQ is used (recommended for multi-instance) and exhausted jobs go to a dead-letter queue (`wa-events-dlq`). Without Redis, a durable local queue is used (SQLite `node:sqlite` when available, JSONL fallback) with dead-letter file/status after max attempts.
-- **Stateless/shared state (Redis mode):** dedupe, rate limits, sessions, and delayed follow-ups are shared across instances. Local mode stores state durably on disk (single-instance).
-- **Conversation order:** messages are partitioned by sender/conversation so one person's messages are handled in sequence (Redis lock + local key queue).
-- **Concurrency controls:** Gemini and WhatsApp calls are limited (`AI_CONCURRENCY`, `WA_SEND_CONCURRENCY`); queue worker concurrency is controlled (`QUEUE_CONCURRENCY`).
+- **Durable queue + retries + DLQ:** inbound messages are processed with retries/backoff using SQLite when available or a JSONL queue fallback, with dead-letter handling after repeated failures. This local queue is intended for a single instance.
+- **Local state:** dedupe, rate limits, sessions, and delayed follow-ups use local storage and are not shared across instances.
+- **Conversation order:** messages are partitioned by sender/conversation so one person's messages are handled in sequence using the local key queue.
+- **Concurrency controls:** Gemini, WhatsApp, and queue concurrency use fixed application defaults.
 - **Cost/latency control:** approved simple FAQs are answered directly in code; Gemini is used for open-ended messages.
 - **Load testing:** see `loadtest/README.md` (`k6`/Artillery). Mock Gemini and WhatsApp during load tests; Promptfoo is for reply quality only.

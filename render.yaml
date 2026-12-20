@@ -19,7 +19,7 @@ services:
         sync: false
       - key: APP_SECRET
         sync: false
-      - key: OWNER_PHONE
+      - key: GEMINI_API_KEY
         sync: false
-      - key: MESSAGE_WEBHOOK_URL
+      - key: OWNER_PHONE
         sync: false

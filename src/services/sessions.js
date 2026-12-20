@@ -1,6 +1,6 @@
 /**
  * Session store (durable + Redis-aware).
- * - Redis (when REDIS_URL set): shared across instances.
+ * - Redis: optional shared state for deployments that configure it.
  * - SQLite (node:sqlite available): durable local.
  * - JSON file fallback: single-instance local.
  */

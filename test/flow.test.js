@@ -28,7 +28,6 @@ beforeEach(() => {
   dataDir = tmpDir();
   config.dataDir = dataDir;
   config.ownerPhone = '919999999999';
-  config.messageWebhookUrl = '';
   config.isProduction = false;
   config.aiEnabled = true;
   config.geminiApiKey = ''; // prevent live Gemini calls in tests

@@ -19,14 +19,10 @@ function envSchema() {
     WHATSAPP_TOKEN: z.string().min(1).optional(),
     PHONE_NUMBER_ID: z.string().min(1).optional(),
     APP_SECRET: z.string().min(1).optional(),
+    GRAPH_VERSION: z.string().optional(),
     OWNER_PHONE: z.string().optional(),
+    DATA_DIR: z.string().optional(),
     GEMINI_API_KEY: z.string().optional(),
-    GEMINI_MODEL: z.string().optional(),
-    AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).optional(),
-    MESSAGE_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).optional(),
-    SENTRY_DSN: z.string().url().optional().or(z.literal('')),
-    REDIS_URL: z.string().optional(),
-    LOG_LEVEL: z.enum(['fatal','error','warn','info','debug','trace','silent']).optional(),
   });
 }
 
@@ -42,7 +38,6 @@ function validateEnv(raw) {
   // fallback minimal checks
   const errors = [];
   if (raw.PORT && (!Number.isFinite(Number(raw.PORT)) || Number(raw.PORT) < 1)) errors.push('PORT must be a valid port');
-  if (raw.AI_TIMEOUT_MS && Number(raw.AI_TIMEOUT_MS) < 1000) errors.push('AI_TIMEOUT_MS too small');
   return { ok: errors.length === 0, errors, data: raw };
 }
 

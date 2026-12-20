@@ -12,8 +12,8 @@ const { maskPhone } = require('../utils/format');
 const { logger } = require('../utils/logger');
 
 const { createLimiter, limitByKey } = require('../utils/limit');
-const aiLimit = createLimiter(Number(process.env.AI_CONCURRENCY) || 2);
-const waLimit = createLimiter(Number(process.env.WA_SEND_CONCURRENCY) || 5);
+const aiLimit = createLimiter(config.aiConcurrency);
+const waLimit = createLimiter(config.waSendConcurrency);
 
 async function generateReplyLimited(text, from, opts) { return aiLimit(() => ai.generateReply(text, from, opts)); }
 async function safeSendLimited(to, body) { return waLimit(() => safeSend(to, body)); }

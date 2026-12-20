@@ -41,8 +41,6 @@ function resetMetrics() {
 beforeEach(() => {
   // reset mutable config between tests
   config.ownerPhone = '';
-  config.messageWebhookUrl = '';
-  config.healthToken = '';
   config.isProduction = false;
   // reset metrics counters
   const m = metrics.snapshot();
@@ -161,11 +159,9 @@ test('content exposes personal profile and menu', () => {
   assert.ok(issues.length > 0); // placeholders should be detected
 });
 
-test('health reports minimal info without token in production mode', async () => {
+test('health reports minimal info in production even when a query token is supplied', async () => {
   const prevProd = config.isProduction;
-  const prevToken = config.healthToken;
   config.isProduction = true;
-  config.healthToken = 'secret';
   const r = await fetch(`${base}/health`);
   const body = await r.json();
   assert.equal(r.status, 200);
@@ -174,10 +170,9 @@ test('health reports minimal info without token in production mode', async () =>
   assert.equal(body.metrics, undefined);
   const r2 = await fetch(`${base}/health?token=secret`);
   const body2 = await r2.json();
-  assert.equal(typeof body2.config.appSecret, 'boolean');
-  assert.equal(typeof body2.metrics.messagesIn, 'number');
+  assert.equal(body2.config, undefined);
+  assert.equal(body2.metrics, undefined);
   config.isProduction = prevProd;
-  config.healthToken = prevToken;
 });
 
 test('phone numbers are masked in logs', () => {

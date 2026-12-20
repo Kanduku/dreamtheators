@@ -15,7 +15,7 @@ if (!config.whatsappToken || !config.phoneNumberId) {
   process.exit(1);
 }
 
-wa.template(to, 'hello_world', 'en_US').then((result) => {
+wa.template(to, 'hello_world').then((result) => {
   const messageId = result?.data?.messages?.[0]?.id;
   if (!result?.ok || !messageId) {
     console.error('Template send failed. Check the API error above.');
