@@ -185,6 +185,14 @@ test('greetings, capability questions, and name questions get distinct direct re
   assert.equal(new Set(replies).size, inputs.length);
 });
 
+test('phone request does not expose unconfigured profile placeholders', async () => {
+  await bot.handleMessage(msg(USER, 'Phone', 'wamid.phone1'));
+  const reply = calls.find((c) => c.type === 'text' && c.to === USER);
+  assert.ok(reply);
+  assert.match(reply.body, /phone number/i);
+  assert.doesNotMatch(reply.body, /Your Name|your@email|your-website|XXXXXXXX/i);
+});
+
 test('unknown free-form message uses AI reply when available', async () => {
   ai.generateReply = async (text) => 'Sure thing — ' + text;
   await bot.handleMessage(msg(USER, 'quantum banana telescope?', 'wamid.ai1'));

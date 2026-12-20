@@ -75,13 +75,13 @@ Edit `bot.config.json` and replace the placeholders with your real info:
 
 This is the profile configuration file; `.env` is reserved for the nine settings listed in `.env.example`. The server logs a warning on startup if profile placeholders are still present.
 
-## Conversational replies (Gemini only, professional)
+## Conversational replies (Gemini, professional)
 
-The bot replies in a **warm, clear, professional voice**. Only real actions stay deterministic: the `menu` button/list, the "leave a message" flow, owner commands, and cancel. Other free-form messages are answered conversationally by **Google Gemini only**.
+The bot replies in a **warm, clear, professional voice**. Greetings and simple profile/contact questions get direct replies; open-ended questions are answered conversationally by **Google Gemini**.
 
 What it does:
 - Uses the stable `gemini-3.8-flash` model consistently (no environment-based model selection or multi-model fanout).
-- Low-temperature, grounded replies + approved FAQ/profile facts from `bot.config.json` and `src/data/faq.js`.
+- Uses general knowledge for general questions; owner-specific answers are grounded in approved facts from `bot.config.json` and `src/data/faq.js`.
 - Structured model output (JSON with `reply` + internal flags) validated in code; actions (message save, confirmations, notifications) remain code-controlled.
 - English-only replies are enforced across text and interactive WhatsApp messages. If a message contains detected non-English text, the bot attempts to rewrite it in English; if that fails, it sends a fixed English fallback.
 - Keeps short conversation memory (14 messages, 1 hour) + a compact per-user summary stored durably.

@@ -234,6 +234,17 @@ async function handleUrgentHandoff(to, text) {
   return 'urgent_handoff';
 }
 
+function profileValue(value) {
+  const text = String(value || '').trim();
+  return text && !/(your name|your@email|your-website|yourname|example\.com|x{3,}|project one|project two|short description)/i.test(text)
+    ? text
+    : '';
+}
+
+function ownerLabel() {
+  return profileValue(C.PROFILE.ownerName) || 'the owner';
+}
+
 function faqDirectReply(text) {
   const t = String(text || '').toLowerCase().trim();
   if (!t) return null;
@@ -241,17 +252,28 @@ function faqDirectReply(text) {
     return "Hi! How can I help you today? I can share information about the owner's work and projects, provide contact details, or pass along a message.";
   }
   if (/^(name|your name|what('s| is) your name|who are you|who is this)[?!. ]*$/.test(t)) {
-    const ownerName = /^(your name|not provided)$/i.test(String(C.PROFILE.ownerName || '').trim())
-      ? 'the owner'
-      : C.PROFILE.ownerName;
-    return `I’m here to help on behalf of ${ownerName}. You can ask about their work, projects, or contact details, or I can pass a message along.`;
+    return `I’m here to help on behalf of ${ownerLabel()}. You can ask about their work, projects, or contact details, or I can pass a message along.`;
   }
   if (/\b(what can you do|what do you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/.test(t)) {
     return "I can share information about the owner's work and projects, provide contact details, or pass a message directly to them. What would you like help with?";
   }
   if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
+  if (/\b(phone|mobile|contact number)\b/.test(t) && t.length < 70) {
+    const phone = profileValue(C.PROFILE.contact.phone);
+    return phone
+      ? `The owner's phone number is ${phone}.`
+      : `I don't have a verified phone number for ${ownerLabel()}. Type "message" if you would like me to ask them to contact you.`;
+  }
   if (/\b(contact|email|website|phone|reach you|social)\b/.test(t) && t.length < 70) {
-    return `You can reach ${C.PROFILE.ownerName} by email at ${C.PROFILE.contact.email} or via ${C.PROFILE.contact.website}. If you would like, type "message" and I can pass a note along.`;
+    const details = [
+      ['Email', profileValue(C.PROFILE.contact.email)],
+      ['Phone', profileValue(C.PROFILE.contact.phone)],
+      ['Website', profileValue(C.PROFILE.contact.website)],
+    ].filter(([, value]) => value);
+    if (!details.length) {
+      return `I don't have verified contact details for ${ownerLabel()} yet. Type "message" if you would like me to pass a note along.`;
+    }
+    return `Here are the contact details I have for ${ownerLabel()}:\n${details.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\nType "message" if you would like me to pass a note along.`;
   }
   if (/\b(hours|availability|available|when.*(reply|respond|available))\b/.test(t) && t.length < 80) {
     return `${C.PROFILE.availability}. If you would like, I can take a message and have it passed along.`;

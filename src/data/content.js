@@ -20,7 +20,7 @@ function loadJsonConfig() {
 const CFG = loadJsonConfig();
 const pick = (cfgValue, fallback) => cfgValue ?? fallback;
 
-const ownerName = pick(CFG.ownerName, 'Your Name');
+const ownerName = pick(CFG.ownerName, 'Nagendra Kumar');
 const cfgSocials = Array.isArray(CFG.socials) ? CFG.socials.filter((s) => s && s.label && s.value) : [];
 const cfgProjects = Array.isArray(CFG.projects)
   ? CFG.projects.map((p) => (p && p.name ? { name: String(p.name), desc: String(p.desc || ''), link: String(p.link || '') } : null)).filter(Boolean)
@@ -37,17 +37,17 @@ const PROFILE = {
   availability: pick(CFG.availability, 'Usually replies within a few hours.'),
   contact: {
     email: pick(CFG.contact?.email, 'your@email.com'),
-    phone: pick(CFG.contact?.phone, '+91 XXXXXXXXXX'),
-    website: pick(CFG.contact?.website, 'https://your-website.com'),
+    phone: pick(CFG.contact?.phone, '+91 9391999571'),
+    website: pick(CFG.contact?.website, 'https://nagendra-hi4y.onrender.com/'),
   },
   socials: cfgSocials.length ? cfgSocials : [
-    { label: 'GitHub', value: 'https://github.com/yourname' },
-    { label: 'LinkedIn', value: 'https://linkedin.com/in/yourname' },
-    { label: 'Instagram', value: 'https://instagram.com/yourname' },
+    { label: 'GitHub', value: 'https://github.com/kanduku' },
+    { label: 'LinkedIn', value: 'https://linkedin.com/in/nagendra-kandukuru/' },
+    { label: 'Instagram', value: 'https://instagram.com/nagendra_kandukuru' },
   ],
   projects: cfgProjects.length ? cfgProjects : [
-    { name: 'Project One', desc: 'Short description of what it does.', link: 'https://example.com' },
-    { name: 'Project Two', desc: 'Short description of what it does.', link: 'https://example.com' },
+    { name: 'Project One', desc: 'Short description of what it does.', link: 'https://kmctechsolutions.in/' },
+   
   ],
 };
 

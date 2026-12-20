@@ -105,7 +105,8 @@ test('AI prompt asks for professional English conversation', () => {
   assert.match(prompt, /politely explain in English that this assistant responds in English/i);
   assert.match(prompt, /warm, clear, professional, and respectful/i);
   assert.match(prompt, /ask at most one focused clarifying question/i);
-  assert.match(prompt, /Use only the approved facts and FAQ below/i);
+  assert.match(prompt, /For general knowledge questions unrelated to the owner/i);
+  assert.match(prompt, /For questions about the owner, use only the approved facts and FAQ/i);
   assert.match(prompt, /Return ONLY a JSON object/i);
   assert.doesNotMatch(prompt, /type menu/i);
 });
