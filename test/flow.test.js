@@ -18,6 +18,7 @@ const followup = require('../src/services/followup');
 const records = require('../src/services/records');
 const knowledge = require('../src/services/knowledge');
 const messages = require('../src/services/messages');
+const { logger } = require('../src/utils/logger');
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'pbot-'));
@@ -497,7 +498,7 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
 test('greetings, capability questions, and name questions get distinct direct replies without AI', async () => {
   const inputs = [
     { text: 'Hi', id: 'wamid.direct1', pattern: /Hi! How can I help\?/i },
-    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /answer questions about the owner's profile and projects/i },
+    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /share the owner's work and contact details/i },
     { text: 'Name', id: 'wamid.direct3', pattern: /help on behalf of the owner/i },
   ];
 
@@ -511,6 +512,22 @@ test('greetings, capability questions, and name questions get distinct direct re
 
   const replies = calls.filter((c) => c.type === 'text' && c.to === USER).map((c) => c.body);
   assert.equal(new Set(replies).size, inputs.length);
+});
+
+test('common typo, location, conversation, and availability questions get grounded direct answers', async () => {
+  const inputs = [
+    { text: 'What ca you do for me?', pattern: /share the owner's work and contact details/i },
+    { text: 'Where are you?', pattern: /listed location is India; no city is specified/i },
+    { text: 'I want to talk with you', pattern: /what would you like to talk about/i },
+    { text: 'Which time are you available?', pattern: /don’t have confirmed personal availability/i },
+  ];
+  for (const [index, input] of inputs.entries()) {
+    await bot.handleMessage(msg(USER, input.text, `wamid.common-${index}`));
+    const reply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.ok(reply, `expected a reply to "${input.text}"`);
+    assert.match(reply.body, input.pattern);
+    assert.doesNotMatch(reply.body, /not able to answer that confidently/i);
+  }
 });
 
 test('work and follow-up questions use profile facts instead of the generic fallback', async () => {
@@ -530,30 +547,40 @@ test('work and follow-up questions use profile facts instead of the generic fall
 test('appointment requests are collected and sent to the owner for confirmation', async () => {
   await bot.handleMessage(msg(USER, 'Can you please book appointment?', 'wamid.appt1'));
   const opening = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(opening.body, /can’t book or confirm an appointment directly/i);
-  assert.match(opening.body, /owner will confirm availability/i);
+  assert.match(opening.body, /What service or meeting is this for, and what future date and time/i);
 
-  await bot.handleMessage(msg(USER, 'Alex', 'wamid.appt2'));
-  await bot.handleMessage(msg(USER, 'skip', 'wamid.appt3'));
-  const datePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(datePrompt.body, /What date and time would you prefer/i);
-
-  await bot.handleMessage(msg(USER, 'Tomorrow at 3 PM', 'wamid.appt4'));
-  const servicePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(servicePrompt.body, /What service or meeting topic/i);
-
-  await bot.handleMessage(msg(USER, 'Discuss a website project', 'wamid.appt4b'));
+  await bot.handleMessage(msg(USER, 'Discuss a website project tomorrow at 3 PM', 'wamid.appt2'));
+  const identityPrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(identityPrompt.body, /May I have your name/i);
+  assert.match(identityPrompt.body, /tomorrow at 3 PM/i);
+  await bot.handleMessage(msg(USER, 'Alex', 'wamid.appt3'));
+  await bot.handleMessage(msg(USER, 'skip', 'wamid.appt4'));
   const confirmation = calls.filter((call) => call.type === 'buttons' && call.to === USER).pop();
   assert.match(confirmation.body, /Appointment request/);
-  assert.match(confirmation.body, /Tomorrow at 3 PM/);
-  assert.match(confirmation.body, /Discuss a website project/);
+  assert.match(confirmation.body, /tomorrow at 3 PM/i);
+  assert.match(confirmation.body, /Discuss website project/i);
   assert.match(confirmation.body, /owner must confirm availability/i);
 
   await bot.handleMessage(interactive(USER, 'confirm', 'Send message', 'wamid.appt5'));
   const ownerAlert = calls.find((call) => call.type === 'text' && call.to === config.ownerPhone && /Appointment request/.test(call.body));
   assert.ok(ownerAlert);
-  assert.match(ownerAlert.body, /Preferred date and time: Tomorrow at 3 PM/);
+  assert.match(ownerAlert.body, /Preferred date and time: tomorrow at 3 PM/i);
   assert.match(ownerAlert.body, /owner confirmation required/i);
+});
+
+test('"fix appointment" captures its proposed time and asks only for the missing service', async () => {
+  await bot.handleMessage(msg(USER, 'Fix the appointment at 10 pm tomorrow', 'wamid.appt-fix1'));
+  const servicePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(servicePrompt.body, /request for tomorrow at 10 pm/i);
+  assert.match(servicePrompt.body, /What service or meeting is this for/i);
+  assert.doesNotMatch(servicePrompt.body, /what future date and time/i);
+
+  await bot.handleMessage(msg(USER, 'Website consultation', 'wamid.appt-fix2'));
+  const namePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(namePrompt.body, /Website consultation on tomorrow at 10 pm/i);
+  assert.match(namePrompt.body, /May I have your name/i);
+
+  await bot.handleMessage(msg(USER, 'cancel', 'wamid.appt-fix3'));
 });
 
 test('phone request does not expose unconfigured profile placeholders', async () => {
@@ -583,6 +610,31 @@ test('AI failure falls back to a human reply', async () => {
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
   assert.match(reply.body, /not able to answer that confidently/i);
+});
+
+test('AI-disabled fallbacks log a safe reason and never include the API key', async () => {
+  const originalAiEnabled = config.aiEnabled;
+  const originalWarn = logger.warn;
+  let event;
+  let fields;
+  config.aiEnabled = false;
+  logger.warn = (data, name) => {
+    if (name === 'ai.reply_unavailable_fallback') {
+      fields = data;
+      event = name;
+    }
+  };
+  try {
+    await bot.handleMessage(msg(USER, 'Can you explain a rare topic?', 'wamid.ai-disabled'));
+    assert.equal(event, 'ai.reply_unavailable_fallback');
+    assert.equal(fields.reason, 'AI replies are disabled');
+    assert.equal(fields.aiEnabled, false);
+    assert.equal(fields.hasGeminiKey, false);
+    assert.doesNotMatch(JSON.stringify(fields), /test-key|AIza/i);
+  } finally {
+    config.aiEnabled = originalAiEnabled;
+    logger.warn = originalWarn;
+  }
 });
 
 test('smalltalk is handled conversationally', async () => {

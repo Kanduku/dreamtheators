@@ -64,7 +64,11 @@ async function start() {
     ragCache: mongo.isEnabled() ? 'mongodb' : config.dataDir,
     dataDir: config.dataDir,
   }, 'storage.mode');
-  logger.info({ model: config.geminiModel, aiEnabled: config.aiEnabled }, 'ai.configuration');
+  logger.info({
+    model: config.geminiModel || 'gemini-3.5-flash',
+    aiEnabled: config.aiEnabled,
+    hasGeminiKey: Boolean(config.geminiApiKey),
+  }, 'ai.configuration');
   if (!mongo.isEnabled() && config.isProduction) {
     logger.error('mongodb.required_for_production');
     process.exitCode = 1;

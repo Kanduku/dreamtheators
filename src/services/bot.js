@@ -342,15 +342,25 @@ function splitReminderTask(text) {
 }
 
 function containsDateTime(text) {
-  if (/\b(hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo)\b/i.test(String(text || ''))) return true;
-  return /\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/i.test(String(text || ''));
+  const source = String(text || '');
+  const hasDate = /\b(today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/i.test(source);
+  const hasTime = /\b(?:at\s*)?(?:[01]?\d|2[0-3])(?::[0-5]\d)?\s*(?:am|pm)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/i.test(source);
+  return hasDate && hasTime;
+}
+
+function extractAppointmentDateTime(text) {
+  const source = String(text || '');
+  const date = source.match(/\b(?:today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo|on\s+\d{4}-\d{1,2}-\d{1,2}|on\s+\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/i);
+  const time = source.match(/\b(?:at\s*)?(?:[01]?\d|2[0-3])(?::[0-5]\d)?\s*(?:am|pm)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/i);
+  if (!date || !time) return '';
+  return `${date[0].replace(/^on\s+/i, '')} at ${time[0].replace(/^at\s*/i, '')}`;
 }
 
 function serviceFromRequest(text) {
   return String(text || '')
     .replace(/\b(?:i|want|would|like|to|reservar|agendar|cita|reuni[oó]n)\b/gi, ' ')
-    .replace(/\b(?:please|can you|could you|book|schedule|arrange|request|make|an?|appointment|meeting|call|for|me|the|owner)\b/gi, ' ')
-    .replace(/\b(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/gi, ' ')
+    .replace(/\b(?:please|can you|could you|book|schedule|arrange|request|make|fix|set up|an?|appointment|meeting|call|for|me|the|owner|at)\b/gi, ' ')
+    .replace(/\b(?:today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/gi, ' ')
     .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -445,8 +455,11 @@ function faqDirectReply(text) {
     if (role) return `The owner works as a ${role.toLowerCase()}. I don’t have more verified project details to share, but I can provide contact information or pass a question along. Which would help?`;
     return `I can share verified details about the owner's work or contact information, or pass a question along. What would you like to know more about?`;
   }
-  if (/\b(what do you do for me|what can you do(?: for me)?|how can you help|what can you help me with)\b/.test(t)) {
-    return "I can answer questions about the owner's profile and projects, share verified contact details, and pass a message or appointment request to them. What would you like help with?";
+  if (/\b(what do you do for me|what c(?:an|a)n? you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/.test(t)) {
+    return "I can share the owner's work and contact details, answer general questions, pass along a message, or submit an appointment request for the owner to confirm. What would help?";
+  }
+  if (/^(?:i want|i would like|i'd like)\s+to\s+(?:talk|chat)\s+(?:with|to)\s+you[?.! ]*$/i.test(t)) {
+    return 'Of course—what would you like to talk about? I can also pass a message to the owner if you would like to speak with them.';
   }
   if (/\b(what do you do|what do you do for work|what kind of work do you do|what is your work|what services do you offer)\b/.test(t)) {
     const role = profileValue(C.PROFILE.role).replace(/\s*\/\s*/g, ' and ');
@@ -464,6 +477,13 @@ function faqDirectReply(text) {
     return `${details.join(' ')} I can share more about a specific project or help with an inquiry. What would you like to know?`;
   }
   if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
+  if (/^(?:where are you|where is the owner|where are you located|what is your location|where do you live)[?!. ]*$/i.test(t)) {
+    const location = profileValue(C.PROFILE.location);
+    if (!location) return 'I don’t have confirmed location details to share. I can pass a question to the owner.';
+    return /^india$/i.test(location)
+      ? 'The listed location is India; no city is specified.'
+      : `The owner is based in ${location}.`;
+  }
   if (/\b(phone|mobile|contact number)\b/.test(t) && t.length < 70) {
     const phone = profileValue(C.PROFILE.contact.phone);
     return phone
@@ -484,8 +504,8 @@ function faqDirectReply(text) {
   if (/\b(hours|availability|available|when.*(reply|respond|available))\b/.test(t) && t.length < 80) {
     const availability = profileValue(C.PROFILE.availability);
     return availability
-      ? `${availability}. If you would like, I can take a message and have it passed along.`
-      : `I don’t have confirmed availability details. I can take a message and have it passed along to the owner.`;
+      ? `${availability}. Appointment times still need confirmation from the owner.`
+      : 'I don’t have confirmed personal availability. I can submit an appointment request, and the owner can confirm a time.';
   }
   return null;
 }
@@ -915,16 +935,27 @@ async function handleFreeform(to, text, options = {}) {
       }
       return 'human_reply';
     }
-    logger.warn({ from: maskPhone(to), aiEnabled: config.aiEnabled, hasGeminiKey: Boolean(config.geminiApiKey), model: config.geminiModel }, 'ai.reply_unavailable_fallback');
   }
 
   // Keep the fallback useful without claiming an answer when Gemini is unavailable.
   const fallback = "I’m not able to answer that confidently right now. I can still share information about the owner's work, projects, and contact details, or pass a message to them. What would you prefer?";
+  const fallbackReason = !config.aiEnabled
+    ? 'AI replies are disabled'
+    : config.geminiApiKey
+      ? 'Gemini returned no validated reply'
+      : 'Gemini API key is not configured';
+  logger.warn({
+    from: maskPhone(to),
+    aiEnabled: config.aiEnabled,
+    hasGeminiKey: Boolean(config.geminiApiKey),
+    model: config.geminiModel || 'gemini-3.5-flash',
+    reason: fallbackReason,
+  }, 'ai.reply_unavailable_fallback');
   await knowledge.recordUnanswered({
     phone: to,
     text,
     category: 'AI reply unavailable',
-    reason: !config.aiEnabled ? 'AI replies are disabled' : config.geminiApiKey ? 'Gemini returned no validated reply' : 'Gemini API key is not configured',
+    reason: fallbackReason,
     suggestedReply: '',
   });
   await safeSend(to, fallback);
@@ -1350,12 +1381,51 @@ async function startMessageFlow(to) {
 }
 
 async function startAppointmentFlow(to, initialRequest) {
-  await sessions.set(to, {
-    step: 'name',
-    data: { requestType: 'Appointment request', initialRequest: String(initialRequest || '').trim() },
-    ts: Date.now(),
-  });
-  await safeSend(to, "I can’t book or confirm an appointment directly, but I can send a request to the owner. The owner will confirm availability. May I have your name?");
+  const initial = String(initialRequest || '').trim();
+  const hasTime = /\b(?:at\s*)?(?:[01]?\d|2[0-3])(?::[0-5]\d)?\s*(?:am|pm)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/i.test(initial);
+  const dueAt = hasTime ? parseReminderDueAt(initial) : null;
+  const data = {
+    requestType: 'Appointment request',
+    initialRequest: initial,
+    service: serviceFromRequest(initial),
+    preferredDateTime: dueAt ? extractAppointmentDateTime(initial) : '',
+  };
+  const session = { data, ts: Date.now() };
+
+  if (!data.preferredDateTime) {
+    session.step = 'appointment_details';
+    await sessions.set(to, session);
+    if (hasTime && !dueAt) {
+      return safeSend(to, data.service
+        ? 'That time appears to have passed or is unclear. What future date and time would you prefer? The owner will confirm availability.'
+        : 'That time appears to have passed or is unclear. What service is this for, and what future date and time would you prefer?');
+    }
+    return safeSend(to, data.service
+      ? 'What future date and time would you prefer? The owner will confirm availability.'
+      : 'What service or meeting is this for, and what future date and time would you prefer?');
+  }
+
+  if (!data.service) {
+    session.step = 'appointment_service';
+    await sessions.set(to, session);
+    return safeSend(to, `I can submit a request for ${data.preferredDateTime}; the owner must confirm availability. What service or meeting is this for?`);
+  }
+  return beginAppointmentIdentity(to, session);
+}
+
+async function beginAppointmentIdentity(to, session) {
+  session.step = 'name';
+  await sessions.set(to, session);
+  const { service, preferredDateTime } = session.data;
+  return safeSend(to, `I can submit your request for ${service} on ${preferredDateTime}; the owner must confirm availability. May I have your name?`);
+}
+
+async function confirmAppointmentRequest(to, session) {
+  const { service, preferredDateTime } = session.data;
+  session.data.message = `Service: ${service}\nPreferred date and time: ${preferredDateTime}`;
+  session.step = 'confirm';
+  await sessions.set(to, session);
+  return followUpButtonsOrConfirm(to, `${summary(session.data)}\n\nThe owner must confirm availability. Send this request?`);
 }
 
 async function continueMessageFlow(to, s, input) {
@@ -1459,9 +1529,14 @@ async function continueMessageFlow(to, s, input) {
       }
       d.contact = (t === 'skip' || !text) ? '' : text;
       if (d.requestType === 'Appointment request') {
-        s.step = 'appointment_details';
-        await sessions.set(to, s);
-        return safeSend(to, 'What service or meeting do you need, and what date and time would you prefer?');
+        if (!d.service || !d.preferredDateTime) {
+          s.step = 'appointment_details';
+          await sessions.set(to, s);
+          return safeSend(to, !d.service
+            ? 'What service or meeting is this for, and what future date and time would you prefer?'
+            : 'What future date and time would you prefer? The owner will confirm availability.');
+        }
+        return confirmAppointmentRequest(to, s);
       }
       s.step = 'message';
       await sessions.set(to, s);
@@ -1478,27 +1553,34 @@ async function continueMessageFlow(to, s, input) {
 
     case 'appointment_details':
       if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service and preferred date/time under ${MAX_MESSAGE_LEN} characters.`);
-      if (!containsDateTime(text)) return safeSend(to, 'What date and time would you prefer?');
-      d.preferredDateTime = text;
-      d.service = serviceFromRequest(d.initialRequest);
+      d.service = d.service || serviceFromRequest(text);
+      if (!containsDateTime(text)) {
+        await sessions.set(to, s);
+        return safeSend(to, d.service
+          ? 'What future date and time would you prefer? For example, tomorrow at 5pm.'
+          : 'What service is this for, and what future date and time would you prefer?');
+      }
+      const dueAt = parseReminderDueAt(text);
+      if (!dueAt) return safeSend(to, 'I could not confirm that as a future date and time. Please send a future time, such as tomorrow at 5pm.');
+      d.preferredDateTime = extractAppointmentDateTime(text);
+      d.service = d.service || serviceFromRequest(d.initialRequest);
       if (!d.service) {
         s.step = 'appointment_service';
         await sessions.set(to, s);
         return safeSend(to, 'What service or meeting topic is this request for?');
       }
-      d.message = `Service: ${d.service}\nPreferred date and time: ${d.preferredDateTime}`;
-      s.step = 'confirm';
-      await sessions.set(to, s);
-      return followUpButtonsOrConfirm(to, `${summary(d)}\n\nThe owner must confirm availability. Send this request?`);
+      return beginAppointmentIdentity(to, s);
 
     case 'appointment_service':
       if (text.length < 2) return safeSend(to, 'What service or meeting topic should I include?');
       if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service or meeting topic under ${MAX_MESSAGE_LEN} characters.`);
       d.service = text;
-      d.message = `Service: ${d.service}\nPreferred date and time: ${d.preferredDateTime}`;
-      s.step = 'confirm';
-      await sessions.set(to, s);
-      return followUpButtonsOrConfirm(to, `${summary(d)}\n\nThe owner must confirm availability. Send this request?`);
+      if (!d.preferredDateTime) {
+        s.step = 'appointment_details';
+        await sessions.set(to, s);
+        return safeSend(to, 'What future date and time would you prefer? The owner will confirm availability.');
+      }
+      return beginAppointmentIdentity(to, s);
 
     case 'confirm':
       if (input.id === 'confirm' || /^(yes|y|confirm|ok|okay|send)$/i.test(text)) return finalise(to, s);
