@@ -1,0 +1,24 @@
+{
+  "botName": "My Personal Assistant",
+  "tagline": "Professional personal assistant",
+  "intro": "Hello. I can help you with information and take a message for the owner.",
+  "ownerName": "Your Name",
+  "ownerRole": "Developer / Creator",
+  "ownerCity": "India",
+  "ownerAbout": "Hi, I'm Your Name. I build things, learn fast, and love working on interesting ideas. Use this bot to know more or to reach me directly.",
+  "availability": "Usually replies within a few hours.",
+  "contact": {
+    "email": "your@email.com",
+    "phone": "+91 XXXXXXXXXX",
+    "website": "https://your-website.com"
+  },
+  "socials": [
+    { "label": "GitHub", "value": "https://github.com/yourname" },
+    { "label": "LinkedIn", "value": "https://linkedin.com/in/yourname" },
+    { "label": "Instagram", "value": "https://instagram.com/yourname" }
+  ],
+  "projects": [
+    { "name": "Project One", "desc": "Short description of what it does.", "link": "https://example.com" },
+    { "name": "Project Two", "desc": "Short description of what it does.", "link": "https://example.com" }
+  ]
+}

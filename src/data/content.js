@@ -1,7 +1,9 @@
 // Single source of truth for your personal bot's content.
 // WhatsApp formatting: *bold*  _italic_  (markdown headers/tables are not supported).
-// Values can be overridden with env vars, so you never have to edit code.
+// Profile/content is loaded from bot.config.json (preferred). Env vars can override for compatibility.
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 
 const LINE = '━━━━━━━━━━━━━━━━━━';
 const env = (name, fallback) => {
@@ -9,12 +11,27 @@ const env = (name, fallback) => {
   return value === undefined || value === '' ? fallback : value;
 };
 
-const ownerName = env('OWNER_NAME', 'Your Name');
+function loadJsonConfig() {
+  const configPath = path.resolve(__dirname, '../../bot.config.json');
+  try {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+const CFG = loadJsonConfig();
+const pick = (envName, cfgValue, fallback) => env(envName, cfgValue ?? fallback);
+
+const ownerName = pick('OWNER_NAME', CFG.ownerName, 'Your Name');
 const envSocials = [
   { label: 'GitHub', value: env('OWNER_GITHUB', '') },
   { label: 'LinkedIn', value: env('OWNER_LINKEDIN', '') },
   { label: 'Instagram', value: env('OWNER_INSTAGRAM', '') },
 ].filter((s) => s.value);
+const cfgSocials = Array.isArray(CFG.socials) ? CFG.socials.filter((s) => s && s.label && s.value) : [];
 
 const parseProject = (value, fallback) => {
   if (!value) return fallback;
@@ -25,33 +42,37 @@ const parseProject = (value, fallback) => {
 const envProjects = [1, 2, 3]
   .map((i) => parseProject(env(`OWNER_PROJECT_${i}`, ''), null))
   .filter(Boolean);
+const cfgProjects = Array.isArray(CFG.projects)
+  ? CFG.projects.map((p) => (p && p.name ? { name: String(p.name), desc: String(p.desc || ''), link: String(p.link || '') } : null)).filter(Boolean)
+  : [];
 
 const PROFILE = {
-  botName: env('BOT_NAME', 'My Personal Assistant'),
+  botName: pick('BOT_NAME', CFG.botName, 'My Personal Assistant'),
   ownerName,
-  tagline: env('BOT_TAGLINE', 'Professional personal assistant'),
-  intro: env('BOT_INTRO', "Hello. I can help you with information and take a message for the owner."),
-  about: env(
+  tagline: pick('BOT_TAGLINE', CFG.tagline, 'Professional personal assistant'),
+  intro: pick('BOT_INTRO', CFG.intro, "Hello. I can help you with information and take a message for the owner."),
+  about: pick(
     'OWNER_ABOUT',
+    CFG.ownerAbout,
     `Hi, I'm ${ownerName}. I build things, learn fast, and love working on interesting ideas. Use this bot to know more or to reach me directly.`,
   ),
-  role: env('OWNER_ROLE', 'Developer / Creator'),
-  location: env('OWNER_CITY', 'India'),
-  availability: env('OWNER_AVAILABILITY', 'Usually replies within a few hours.'),
+  role: pick('OWNER_ROLE', CFG.ownerRole, 'Developer / Creator'),
+  location: pick('OWNER_CITY', CFG.ownerCity, 'India'),
+  availability: pick('OWNER_AVAILABILITY', CFG.availability, 'Usually replies within a few hours.'),
   contact: {
-    email: env('OWNER_EMAIL', 'your@email.com'),
-    phone: env('OWNER_CONTACT_PHONE', '+91 XXXXXXXXXX'),
-    website: env('OWNER_WEBSITE', 'https://your-website.com'),
+    email: pick('OWNER_EMAIL', CFG.contact?.email, 'your@email.com'),
+    phone: pick('OWNER_CONTACT_PHONE', CFG.contact?.phone, '+91 XXXXXXXXXX'),
+    website: pick('OWNER_WEBSITE', CFG.contact?.website, 'https://your-website.com'),
   },
-  socials: envSocials.length ? envSocials : [
+  socials: envSocials.length ? envSocials : (cfgSocials.length ? cfgSocials : [
     { label: 'GitHub', value: 'https://github.com/yourname' },
     { label: 'LinkedIn', value: 'https://linkedin.com/in/yourname' },
     { label: 'Instagram', value: 'https://instagram.com/yourname' },
-  ],
-  projects: envProjects.length ? envProjects : [
+  ]),
+  projects: envProjects.length ? envProjects : (cfgProjects.length ? cfgProjects : [
     { name: 'Project One', desc: 'Short description of what it does.', link: 'https://example.com' },
     { name: 'Project Two', desc: 'Short description of what it does.', link: 'https://example.com' },
-  ],
+  ]),
 };
 
 const fmtList = (items) => items.map((item) => `• ${item}`).join('\n');
