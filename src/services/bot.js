@@ -8,6 +8,7 @@ const config = require('../config');
 const metrics = require('./metrics');
 const C = require('../data/content');
 const ai = require('./ai');
+const followup = require('./followup');
 const { maskPhone } = require('../utils/format');
 
 const MAX_NAME_LEN = 80;
@@ -57,12 +58,19 @@ function isOwner(from) {
 }
 
 function parseInput(msg) {
-  if (msg.type === 'text') return { id: null, text: (msg.text?.body || '').trim() };
+  if (msg.type === 'text') return { id: null, text: (msg.text?.body || '').trim(), type: 'text' };
   if (msg.type === 'interactive') {
     const r = msg.interactive?.list_reply || msg.interactive?.button_reply || {};
-    return { id: r.id || null, text: (r.title || '').trim() };
+    return { id: r.id || null, text: (r.title || '').trim(), type: 'interactive' };
   }
-  if (msg.type === 'button') return { id: msg.button?.payload || null, text: (msg.button?.text || '').trim() };
+  if (msg.type === 'button') return { id: msg.button?.payload || null, text: (msg.button?.text || '').trim(), type: 'button' };
+  if (msg.type === 'audio' || msg.type === 'voice') {
+    const a = msg.audio || msg.voice || {};
+    return { id: null, text: '', type: 'audio', mediaId: a.id, mimeType: a.mime_type || 'audio/ogg' };
+  }
+  if (msg.type === 'image') return { id: null, text: (msg.image?.caption || '').trim(), type: 'image' };
+  if (msg.type === 'video') return { id: null, text: (msg.video?.caption || '').trim(), type: 'video' };
+  if (msg.type === 'document') return { id: null, text: (msg.document?.caption || '').trim(), type: 'document' };
   return { id: null, text: '', unsupported: true, mediaType: msg.type || 'unknown' };
 }
 
@@ -71,13 +79,14 @@ const MENU_IDS = new Set(['about', 'projects', 'contact', 'message', 'help', 'me
 function keywordIntent(t) {
   const s = String(t || '').toLowerCase().trim();
   if (!s) return null;
-  if (/^(hi+|hello+|hey+|hai+|yo+|start|menu|namaste|hola|hii+|heyy+)\b/.test(s)) return 'menu';
-  if (/^help$|\b(help|options|commands|what can you do|how does this work)\b/.test(s)) return 'help';
-  if (/\b(about|who are you|who is this|intro|profile|owner|yourself|tell me about)\b/.test(s)) return 'about';
+  // Only real actions stay deterministic. Greetings/small talk/about/etc. are
+  // handled conversationally by Gemini so the chat feels human.
+  if (/^menu\b/.test(s)) return 'menu';
+  if (/\b(help|options|commands|what can you do|how does this work)\b/.test(s)) return 'help';
+  if (/\b(about|who are you|who is this|intro|profile|yourself|tell me about)\b/.test(s)) return 'about';
   if (/\b(project|projects|work|portfolio|github|built|build|made|apps?|websites?)\b/.test(s)) return 'projects';
-  if (/\b(contact|email|phone|social|reach|linkedin|instagram|website|call|whatsapp number)\b/.test(s)) return 'contact';
-  if (/\b(message|leave a message|leave msg|send message|note|talk to|reach out|ping|dm|connect me)\b/.test(s)) return 'message';
-  if (/^(ok|okay|okk+|k|thanks|thank you|thx|ty|cool|great|nice|awesome|got it|sure|bye|goodbye|see you|gn|good night)\b/.test(s)) return 'smalltalk';
+  if (/\b(contact|email|phone|social|linkedin|instagram|website|whatsapp number)\b/.test(s)) return 'contact';
+  if (/\b(message|leave a message|leave msg|send message|leave a note|talk to|reach out|ping|dm)\b/.test(s)) return 'message';
   return null;
 }
 
@@ -101,18 +110,6 @@ async function sendMenu(to) {
   return result;
 }
 
-async function followUpButtons(to, body) {
-  const result = await wa.buttons(to, body, [
-    { id: 'message', title: 'Leave a message' },
-    { id: 'menu', title: 'Menu' },
-  ]);
-  if (!result.ok) {
-    console.warn('[bot] buttons failed, falling back to text');
-    await wa.text(to, `${body}\n\n_Type *menu* for options, or *message* to leave a note._`);
-  }
-  return result;
-}
-
 async function safeMarkRead(messageId) {
   if (!messageId) return;
   try {
@@ -129,25 +126,111 @@ async function safeSend(to, body) {
   return result;
 }
 
-async function handleFreeform(to, text) {
-  const reply = await ai.generateReply(text, to);
+const QUICK_KEYS = ['details', 'contact', 'note'];
+
+function quickRepliesFor(text) {
+  const s = String(text || '').toLowerCase();
+  if (!s) return [];
+  if (/\b(price|cost|quote|project|build|make|website|app|hire|work|collab|service)\b/.test(s)) {
+    return [
+      { id: 'about', title: 'Tell me more' },
+      { id: 'contact', title: 'Share contact' },
+      { id: 'message', title: 'Leave a note' },
+    ];
+  }
+  if (/\b(call|reach|contact|email|phone|whatsapp|instagram|linkedin|github)\b/.test(s)) {
+    return [
+      { id: 'contact', title: 'Share contact' },
+      { id: 'message', title: 'Leave a note' },
+    ];
+  }
+  return [];
+}
+
+function parseTime(t) {
+  const m = String(t || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  return { h: Number(m[1]), m: Number(m[2]) };
+}
+
+function isWithinBusinessHours(date = new Date()) {
+  const days = new Set(String(config.businessDays || '0-6').split(',').flatMap((part) => {
+    const p = part.trim();
+    const m = p.match(/^(\d)-(\d)$/);
+    if (m) return Array.from({ length: Number(m[2]) - Number(m[1]) + 1 }, (_, i) => Number(m[1]) + i);
+    return p ? [Number(p)] : [];
+  }));
+  const start = parseTime(config.businessStart);
+  const end = parseTime(config.businessEnd);
+  if (!start || !end) return true;
+  let day = 0;
+  let minutes = 0;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: config.businessTz, weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(date);
+    const get = (type) => parts.find((p) => p.type === type)?.value;
+    const dow = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[get('weekday')] ?? 0;
+    day = dow;
+    minutes = Number(get('hour')) * 60 + Number(get('minute'));
+  } catch {
+    return true;
+  }
+  if (!days.has(day)) return false;
+  const startMin = start.h * 60 + start.m;
+  const endMin = end.h * 60 + end.m;
+  return minutes >= startMin && minutes < endMin;
+}
+
+function detectSentiment(text) {
+  const s = String(text || '').toLowerCase();
+  if (!s) return 'neutral';
+  if (/\b(angry|upset|frustrated|bad|terrible|worst|useless|stupid|hate|scam|fraud|cheat|not working|broken|rude|wtf)\b/.test(s)) return 'negative';
+  return 'neutral';
+}
+
+function isUrgent(text) {
+  return /\b(urgent|asap|emergency|call me|call now|speak to (a )?human|real person|manager|escalate|immediately|help me now)\b/i.test(String(text || ''));
+}
+
+function isGroupMessage(msg) {
+  const jid = String(msg?.context?.from || msg?.from || '');
+  return /@g\.us$/.test(jid) || msg?.chat_type === 'group';
+}
+
+function isMentioned(msg) {
+  const t = String(msg?.text?.body || '').toLowerCase();
+  const name = String(C.PROFILE.ownerName || '').toLowerCase().trim().split(/\s+/)[0];
+  if (name && !/your/.test(name) && t.includes(name)) return true;
+  return false;
+}
+
+async function handleUrgentHandoff(to, text) {
+  metrics.inc('handoffs');
+  await safeSend(to, "I hear you. I’ll get this in front of the owner now. Can you share your name and best way to reach you?\n\nOr just type *message* to leave the details.");
+  if (config.ownerPhone && !isOwner(to)) {
+    await wa.text(config.ownerPhone,
+      `🔴 *Urgent / human request*\nFrom: +${to}\nMessage: ${String(text || '').slice(0, 400)}\n\nReply to them directly on WhatsApp.`);
+  }
+  return 'urgent_handoff';
+}
+
+async function handleFreeform(to, text, options = {}) {
+  const reply = await ai.generateReply(text, to, options);
   if (reply) {
-    await safeSend(to, reply);
-    return 'ai_reply';
+    const quick = quickRepliesFor(text);
+    if (quick.length) {
+      const r = await wa.buttons(to, reply, quick);
+      if (!r.ok) await safeSend(to, reply);
+    } else {
+      await safeSend(to, reply);
+    }
+    return 'human_reply';
   }
 
-  // No AI configured or AI failed: be helpful instead of dead-ending.
-  await safeSend(
-    to,
-    `I got your message: "_${String(text || '').slice(0, 120)}_"\n\n` +
-    "I can help with:\n" +
-    "• *about* - about the owner\n" +
-    "• *projects* - work/projects\n" +
-    "• *contact* - contact & socials\n" +
-    "• *message* - leave a note for the owner\n\n" +
-    "Type *menu* to see options, or type *message* if you'd like me to pass your note along.",
-  );
-  return 'fallback_helpful';
+  // No AI configured or AI failed: still stay human, never dump a menu.
+  await safeSend(to, "Hmm, I didn’t quite get that 😅 Kya bolna chahta hai? Thoda clear karke bhej de.");
+  return 'human_fallback';
 }
 
 function lastMessages(limit = 5) {
@@ -198,26 +281,58 @@ async function handleMessage(msg) {
   try {
     const to = msg.from;
     const input = parseInput(msg);
-    const t = input.text.toLowerCase();
+    let t = input.text.toLowerCase();
     const owner = isOwner(to);
 
+    if (isGroupMessage(msg) && config.groupMentionOnly && !isMentioned(msg)) {
+      metrics.inc('groupSkips');
+      logEvent('group_skipped', { from: maskPhone(to) });
+      return;
+    }
+
     logEvent('message_in', { from: maskPhone(to), type: msg.type, hasId: Boolean(input.id), owner });
+    followup.cancel(to);
 
     const limited = rateLimit(to);
     if (limited !== 'ok') {
       metrics.inc('rateLimited');
       logEvent('rate_limited', { from: maskPhone(to), reason: limited });
-      // Never silently drop. For rapid double-taps we still answer; for true bursts we warn.
       if (limited === 'limit') {
-        await safeSend(to, "You're sending messages a bit quickly — I got you. Please wait a moment and try again.");
+        await safeSend(to, "Whoa, a bit quick there 😄 Give me a sec and try again.");
         return;
       }
-      // 'slow' (rapid follow-up): continue handling so the user still gets a reply.
     }
 
     await safeMarkRead(msg.id);
 
-    // Owner admin commands (work even during a flow).
+    // Voice note / audio: transcribe, then reply like a normal text message.
+    if (input.type === 'audio') {
+      if (!config.aiEnabled || !config.geminiApiKey) {
+        await safeSend(to, "I got your voice note, but I can’t play it right now. Mind sending it as text? 😊");
+        metrics.inc('messagesHandled');
+        return;
+      }
+      const media = await wa.downloadMedia(input.mediaId);
+      if (!media.ok) {
+        await safeSend(to, "I couldn’t catch that voice note clearly 😅 Can you send it again or type it out?");
+        logEvent('audio_download_failed', { from: maskPhone(to), reason: media.error || media.status });
+        metrics.inc('messagesHandled');
+        return;
+      }
+      const transcript = await ai.transcribeAudio(media.buffer, media.mimeType);
+      if (!transcript) {
+        await safeSend(to, "I couldn’t make out that voice note 😅 Can you say it once more, or just type it?");
+        metrics.inc('messagesHandled');
+        return;
+      }
+      input.text = transcript;
+      t = transcript.toLowerCase();
+      logEvent('audio_transcribed', { from: maskPhone(to) });
+      if (config.ownerPhone && !owner) {
+        await wa.text(config.ownerPhone, `🎙️ *Voice note from +${to}*\n${transcript.slice(0, 500)}`);
+      }
+    }
+
     if (owner && t.startsWith('/')) {
       const handled = await handleOwnerCommand(to, t);
       if (handled) {
@@ -227,28 +342,35 @@ async function handleMessage(msg) {
       }
     }
 
-    if (input.unsupported) {
+    const mediaOnly = ['image', 'video', 'document'].includes(input.type) && !input.text;
+    if (input.unsupported || mediaOnly) {
       metrics.inc('messagesHandled');
-      await safeSend(to, "I can read text messages best right now 🙏\nType *menu* to see options, *message* to leave a note, or send your question as text and I'll help.");
+      await safeSend(to, "I saw that, but I can only read text or voice notes properly right now 😅 Send it as a message and I’ll get back to you.");
       if (config.ownerPhone && !owner) {
         await wa.text(config.ownerPhone,
-          `🔔 *Non-text message received*\nFrom: +${to}\nType: ${input.mediaType}\nMessage ID: ${msg.id || '-'}\n\n(Ask them to send a text message, or follow up directly.)`);
+          `🔔 *Non-text message received*
+From: +${to}
+Type: ${input.mediaType || input.type}
+Message ID: ${msg.id || '-'}
+
+(Ask them to send a text message, or follow up directly.)`);
       }
-      logEvent('unsupported_message', { from: maskPhone(to), mediaType: input.mediaType });
+      logEvent('unsupported_message', { from: maskPhone(to), mediaType: input.mediaType || input.type });
       return;
     }
 
-    // Global cancel.
     if (/^(cancel|stop|exit|reset)$/i.test(t) || input.id === 'cancel') {
       const session = await sessions.get(to);
       if (session) {
         await sessions.remove(to);
         metrics.inc('messageFlowAbandoned');
-        await safeSend(to, '❌ Cancelled. No problem!');
+        await safeSend(to, 'No worries, cancelled 👍 What else is up?');
         logEvent('flow_cancelled', { from: maskPhone(to), step: session.step });
+      } else {
+        await safeSend(to, 'Nothing to cancel — what’s on your mind?');
       }
       metrics.inc('messagesHandled');
-      return sendMenu(to);
+      return;
     }
 
     let intent = MENU_IDS.has(input.id) ? input.id : null;
@@ -266,6 +388,14 @@ async function handleMessage(msg) {
     if (!intent && session) {
       await continueMessageFlow(to, session, input);
       metrics.inc('messagesHandled');
+      followup.schedule(to, "Hey, still there? 😊 If you want to finish that note, I'm here.");
+      return;
+    }
+
+    if (!intent && isUrgent(input.text) && !owner) {
+      const outcome = await handleUrgentHandoff(to, input.text);
+      metrics.inc('messagesHandled');
+      logEvent('handled', { from: maskPhone(to), intent: outcome });
       return;
     }
 
@@ -273,29 +403,18 @@ async function handleMessage(msg) {
     switch (intent) {
       case 'menu':
         await sendMenu(to);
-        break;
-      case 'about':
-        await followUpButtons(to, C.text.about());
-        break;
-      case 'projects':
-        await followUpButtons(to, C.text.projects());
-        break;
-      case 'contact':
-        await followUpButtons(to, C.text.contact());
-        break;
-      case 'help':
-        await followUpButtons(to, C.text.help());
+        followup.cancel(to);
         break;
       case 'message':
         await startMessageFlow(to);
         outcome = 'message_flow_start';
+        followup.cancel(to);
         break;
-      case 'smalltalk':
-        await safeSend(to, "Happy to help! 😊\n\nType *menu* to see options, *message* to leave a note for the owner, or just ask me anything.");
-        outcome = 'smalltalk';
-        break;
-      default:
-        outcome = await handleFreeform(to, input.text);
+      default: {
+        const options = { away: !isWithinBusinessHours(), sentiment: detectSentiment(input.text) };
+        outcome = await handleFreeform(to, input.text, options);
+        followup.schedule(to);
+      }
     }
 
     metrics.inc('messagesHandled');
@@ -303,9 +422,8 @@ async function handleMessage(msg) {
   } catch (err) {
     console.error('[bot] handleMessage failed:', err);
     try {
-      if (msg?.from) {
-        await wa.text(msg.from, "Sorry, something went wrong on my side. Please try again, or type *menu* for options.");
-      }
+      const to = msg?.from;
+      if (to) await wa.text(to, "Sorry, something went wrong on my side 😅 Try again in a sec.");
     } catch (_) {
       // last resort: nothing more we can do
     }
@@ -315,7 +433,7 @@ async function handleMessage(msg) {
 // ---------------- leave-a-message flow ----------------
 async function startMessageFlow(to) {
   await sessions.set(to, { step: 'name', data: {}, ts: Date.now() });
-  await safeSend(to, "✉️ *Leave a message*\n_(Type *cancel* anytime to stop.)_\n\nFirst, what's your *name*?");
+  await safeSend(to, "Sure, I'll pass it on 🙂 What's your name?\n_(Type cancel anytime to stop.)_");
 }
 
 async function continueMessageFlow(to, s, input) {
@@ -325,39 +443,39 @@ async function continueMessageFlow(to, s, input) {
 
   switch (s.step) {
     case 'name':
-      if (text.length < 2) return safeSend(to, 'Please type your name 🙂');
-      if (text.length > MAX_NAME_LEN) return safeSend(to, `Please keep the name under ${MAX_NAME_LEN} characters.`);
+      if (text.length < 2) return safeSend(to, 'Do me a favour and type your name 🙂');
+      if (text.length > MAX_NAME_LEN) return safeSend(to, `That name’s a bit long — under ${MAX_NAME_LEN} characters please.`);
       d.name = text;
       s.step = 'contact';
       await sessions.set(to, s);
-      return safeSend(to, `Nice to meet you, *${d.name}*! How can I reach you back? (email or phone)\n\n_Type *skip* if you prefer not to share._`);
+      return safeSend(to, `Nice to meet you, ${d.name}! How can I reach you back? Email or phone is fine.\n\n_Type skip if you’d rather not share._`);
 
     case 'contact': {
       if (t !== 'skip' && text.length > MAX_CONTACT_LEN) {
-        return safeSend(to, `Please keep contact details under ${MAX_CONTACT_LEN} characters, or type *skip*.`);
+        return safeSend(to, `That’s a bit long — under ${MAX_CONTACT_LEN} characters, or just type skip.`);
       }
       d.contact = (t === 'skip' || !text) ? '' : text;
       s.step = 'message';
       await sessions.set(to, s);
-      return safeSend(to, 'Got it. What message would you like to leave?');
+      return safeSend(to, 'Got it. What did you want to say?');
     }
 
     case 'message':
-      if (text.length < 2) return safeSend(to, 'Please type a short message so I can pass it along.');
-      if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep your message under ${MAX_MESSAGE_LEN} characters (it’s currently ${text.length}).`);
+      if (text.length < 2) return safeSend(to, 'Hmm, that’s too short — type a little more so I can pass it along.');
+      if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `That’s ${text.length} characters — can you keep it under ${MAX_MESSAGE_LEN}?`);
       d.message = text;
       s.step = 'confirm';
       await sessions.set(to, s);
-      return followUpButtonsOrConfirm(to, summary(d) + '\n\nShall I send this?');
+      return followUpButtonsOrConfirm(to, summary(d) + '\n\nGood to send?');
 
     case 'confirm':
       if (input.id === 'confirm' || /^(yes|y|confirm|ok|okay|send)$/i.test(text)) return finalise(to, s);
-      return followUpButtonsOrConfirm(to, 'Please tap *Send message* to submit, or *Cancel* to stop.');
+      return followUpButtonsOrConfirm(to, 'Want me to send it, or should we scrap it?');
 
     default:
       await sessions.remove(to);
       metrics.inc('messageFlowAbandoned');
-      return safeSend(to, "Let's start over. Type *menu* to see options.");
+      return safeSend(to, "Let’s start fresh — what’s on your mind?");
   }
 }
 
@@ -391,9 +509,9 @@ async function finalise(to, s) {
     createdAt: new Date().toISOString(),
   });
 
-  const warn = saved ? '' : '\n\n_(Note: there was a small issue saving this on my side, but I may have still notified the owner.)_';
+  const warn = saved ? '' : '\n\n_(Small hiccup saving it on my side, but you’ll still get a reply.)_';
   await safeSend(to,
-    `✅ *Message received!*\n🔖 Reference: *${id}*\n\n${summary(d)}\n\nThanks for reaching out — I'll get back to you soon.${warn}\n\n${C.text.footer}`);
+    `Done — I’ve got your note and will get back to you 🙂\n🔖 Ref: *${id}*\n\n${summary(d)}${warn}`);
 
   if (config.ownerPhone && !isOwner(to)) {
     await wa.text(config.ownerPhone, `🔔 *New message ${id}*\n📱 +${to}\n\n${summary(d)}`);

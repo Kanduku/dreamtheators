@@ -19,6 +19,7 @@ const config = require('../src/config');
 const metrics = require('../src/services/metrics');
 const { saveMessage } = require('../src/services/messages');
 const { maskPhone } = require('../src/utils/format');
+const ai = require('../src/services/ai');
 
 let server, base;
 before(() => new Promise((resolve) => {
@@ -83,7 +84,7 @@ test('POST /webhook accepts valid signature', async () => {
 });
 
 test('keyword intents map to personal bot actions', () => {
-  assert.equal(keywordIntent('hi'), 'menu');
+  assert.equal(keywordIntent('hi'), null); // greetings are handled conversationally
   assert.equal(keywordIntent('help'), 'help');
   assert.equal(keywordIntent('what can you do'), 'help');
   assert.equal(keywordIntent('tell me about you'), 'about');
@@ -91,8 +92,32 @@ test('keyword intents map to personal bot actions', () => {
   assert.equal(keywordIntent('how can I contact you'), 'contact');
   assert.equal(keywordIntent('I want to leave a message'), 'message');
   assert.equal(keywordIntent('random nonsense'), null);
-  assert.equal(keywordIntent('thanks'), 'smalltalk');
-  assert.equal(keywordIntent('ok'), 'smalltalk');
+  assert.equal(keywordIntent('thanks'), null); // small talk is handled conversationally
+  assert.equal(keywordIntent('ok'), null);
+});
+
+test('AI prompt asks for human conversation and language mirroring', () => {
+  const prompt = ai._test.systemPrompt();
+  assert.match(prompt, /real person who owns this number/i);
+  assert.match(prompt, /Do NOT sound like a bot/i);
+  assert.match(prompt, /Mirror the user’s language AND script style/i);
+  assert.match(prompt, /yalavunavu akadanunchi/i);
+  assert.match(prompt, /ask a short clarifying question/i);
+  assert.match(prompt, /Never translate unless the user explicitly asks/i);
+  assert.doesNotMatch(prompt, /type menu/i);
+});
+
+test('chat memory keeps recent context and expires old threads', () => {
+  const phone = '911111111111';
+  ai._test.clearHistory(phone);
+  for (let i = 0; i < ai._test.MAX_HISTORY + 5; i += 1) {
+    ai._test.remember(phone, i % 2 ? 'assistant' : 'user', 'msg-' + i);
+  }
+  const recent = ai._test.getHistory(phone);
+  assert.equal(recent.length, ai._test.MAX_HISTORY);
+  assert.equal(recent[0].content, 'msg-5');
+  assert.equal(recent[recent.length - 1].content, 'msg-' + (ai._test.MAX_HISTORY + 4));
+  ai._test.clearHistory(phone);
 });
 
 test('content exposes personal profile and menu', () => {

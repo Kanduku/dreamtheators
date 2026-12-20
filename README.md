@@ -73,9 +73,20 @@ Edit `src/data/content.js` and replace the placeholders with your real info:
 
 This is the only file you need to change to personalize the bot. The server logs a warning on startup if placeholders are still present.
 
-## Answer any message (optional AI fallback)
+## Answer any message (human chat + Gemini only)
 
-The bot is **rule-first**: menu/buttons, about/projects/contact/help, the "leave a message" flow, owner commands, and cancel always work deterministically. For every other free-form message, the bot uses **Google Gemini only** so the user never gets a dead-end "I didn't catch that" reply.
+The bot chats **like a human**. Only real actions stay deterministic: the `menu` button/list, the "leave a message" flow, owner commands, and cancel. Greetings, small talk, about/projects/contact/help, and every other free-form message are answered conversationally by **Google Gemini only** — no canned menu dumps, no "I didn't catch that" dead ends.
+
+What it now does:
+- Understands any language and mirrors script/style (including romanized Telugu/Tamil/Hinglish, e.g. `yalavunavu akadanunchi`).
+- Keeps short conversation memory (14 messages, 1 hour) + a compact per-user memory saved to `data-store/ai-memory.json` across restarts.
+- Handles **voice notes**: downloads audio, transcribes with Gemini, then replies naturally.
+- Human handoff on urgent requests (`call me`, `urgent`, `real person`): alerts owner and asks for details.
+- Business-hours/away awareness (`BUSINESS_TZ/START/END/DAYS`) so it can reply like you are asleep/away.
+- Gentle follow-up after silence (respects the 24-hour WhatsApp window; uses template when needed).
+- Smart quick-reply chips only when relevant (not every message).
+- Sentiment-aware tone for frustrated users.
+- Group-safe: in groups replies only when mentioned (configurable).
 
 Only one thing is required: a Gemini API key in `.env` (or on Render). There is **no URL to configure** — the Gemini REST endpoint is built into `src/services/ai.js`, and no other AI provider/key is used.
 
@@ -87,9 +98,9 @@ GEMINI_API_KEY=<your-gemini-key>
 # AI_ENABLED=true
 ```
 
-The AI system prompt is built from `src/data/content.js` (owner name, about, projects, contact, socials, availability, tone), so answers stay grounded in your real info and can't invent details. It uses a short in-memory chat memory (30 min) so follow-up questions make sense.
+Personalize your identity in `.env` (see `.env.example`): `OWNER_NAME`, `OWNER_ROLE`, `OWNER_CITY`, `OWNER_AVAILABILITY`, contact/socials, and `OWNER_PROJECT_1/2/3` (`Name|Description|Link`). The AI prompt is built from this, so replies stay grounded in your real info and never invent details.
 
-If `GEMINI_API_KEY` is missing or the Gemini call fails, the bot still replies with a helpful text that offers "menu" and "message" — no silent dead ends.
+If `GEMINI_API_KEY` is missing or the Gemini call fails, the bot still replies with a helpful human message — no silent dead ends.
 
 ## How messages are stored
 

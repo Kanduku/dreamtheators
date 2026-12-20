@@ -1,27 +1,54 @@
 // Single source of truth for your personal bot's content.
 // WhatsApp formatting: *bold*  _italic_  (markdown headers/tables are not supported).
+// Values can be overridden with env vars, so you never have to edit code.
+require('dotenv').config();
+
 const LINE = '━━━━━━━━━━━━━━━━━━';
+const env = (name, fallback) => {
+  const value = process.env[name];
+  return value === undefined || value === '' ? fallback : value;
+};
+
+const ownerName = env('OWNER_NAME', 'Your Name');
+const envSocials = [
+  { label: 'GitHub', value: env('OWNER_GITHUB', '') },
+  { label: 'LinkedIn', value: env('OWNER_LINKEDIN', '') },
+  { label: 'Instagram', value: env('OWNER_INSTAGRAM', '') },
+].filter((s) => s.value);
+
+const parseProject = (value, fallback) => {
+  if (!value) return fallback;
+  const [name, desc, link] = String(value).split('|').map((p) => p.trim());
+  return name ? { name, desc: desc || '', link: link || '' } : fallback;
+};
+
+const envProjects = [1, 2, 3]
+  .map((i) => parseProject(env(`OWNER_PROJECT_${i}`, ''), null))
+  .filter(Boolean);
 
 const PROFILE = {
-  botName: 'My Personal Assistant',
-  ownerName: 'Your Name', // <-- change this to your name
-  tagline: 'Personal WhatsApp assistant',
-  intro: "Hey! 👋 I'm the personal assistant here. I can share a bit about the owner and help you leave a message.",
-  about: "Hi, I'm Your Name. I build things, learn fast, and love working on interesting ideas. Use this bot to know more or to reach me directly.",
-  role: 'Developer / Creator',
-  location: 'India',
-  availability: 'Usually replies within a few hours.',
+  botName: env('BOT_NAME', 'My Personal Assistant'),
+  ownerName,
+  tagline: env('BOT_TAGLINE', 'Just here to chat'),
+  intro: env('BOT_INTRO', "Hey! 👋 I'm here — ask me anything, or just chat."),
+  about: env(
+    'OWNER_ABOUT',
+    `Hi, I'm ${ownerName}. I build things, learn fast, and love working on interesting ideas. Use this bot to know more or to reach me directly.`,
+  ),
+  role: env('OWNER_ROLE', 'Developer / Creator'),
+  location: env('OWNER_CITY', 'India'),
+  availability: env('OWNER_AVAILABILITY', 'Usually replies within a few hours.'),
   contact: {
-    email: 'your@email.com',
-    phone: '+91 XXXXXXXXXX',
-    website: 'https://your-website.com',
+    email: env('OWNER_EMAIL', 'your@email.com'),
+    phone: env('OWNER_CONTACT_PHONE', '+91 XXXXXXXXXX'),
+    website: env('OWNER_WEBSITE', 'https://your-website.com'),
   },
-  socials: [
+  socials: envSocials.length ? envSocials : [
     { label: 'GitHub', value: 'https://github.com/yourname' },
     { label: 'LinkedIn', value: 'https://linkedin.com/in/yourname' },
     { label: 'Instagram', value: 'https://instagram.com/yourname' },
   ],
-  projects: [
+  projects: envProjects.length ? envProjects : [
     { name: 'Project One', desc: 'Short description of what it does.', link: 'https://example.com' },
     { name: 'Project Two', desc: 'Short description of what it does.', link: 'https://example.com' },
   ],
@@ -57,7 +84,7 @@ Please choose an option below 👇`,
     '*menu* - show options',
   ])}\n\nYou can also just type your question and I'll do my best to help.`,
 
-  fallback: `I didn't quite catch that 🙏\n\nI can help with:\n• *about* - know about the owner\n• *projects* - see work/projects\n• *contact* - contact & socials\n• *message* - leave a note for the owner\n\nType *menu* for options, or just ask your question in your own words.`,
+  fallback: `Hmm, I didn’t quite get that 😅 Say it another way and I’ll help.`,
 
   footer: `✨ *${PROFILE.botName}*`,
 };

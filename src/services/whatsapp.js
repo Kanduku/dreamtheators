@@ -5,6 +5,8 @@ const MAX_ATTEMPTS = 3;
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 
 const url = () => `https://graph.facebook.com/${config.graphVersion}/${config.phoneNumberId}/messages`;
+const mediaUrl = (id) => `https://graph.facebook.com/${config.graphVersion}/${id}`;
+const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
 
 async function callApi(payload, attempt = 1) {
   if (!config.phoneNumberId || !config.whatsappToken) {
@@ -82,6 +84,45 @@ async function template(to, name = 'hello_world', languageCode = 'en_US') {
 
 const markRead = (messageId) => callApi({ status: 'read', message_id: messageId });
 
+/** Download a WhatsApp media object. Returns a Buffer + mime type. */
+async function downloadMedia(mediaId) {
+  if (!config.phoneNumberId || !config.whatsappToken || !mediaId) {
+    return { ok: false, error: 'not_configured' };
+  }
+  try {
+    const metaRes = await fetch(`${mediaUrl(mediaId)}?fields=url`, {
+      headers: { Authorization: `Bearer ${config.whatsappToken}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    const meta = await metaRes.json().catch(() => ({}));
+    if (!metaRes.ok || !meta.url) {
+      console.error('[whatsapp] media url failed', metaRes.status, JSON.stringify(meta));
+      return { ok: false, status: metaRes.status, data: meta };
+    }
+
+    const fileRes = await fetch(meta.url, {
+      headers: { Authorization: `Bearer ${config.whatsappToken}` },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!fileRes.ok) return { ok: false, status: fileRes.status };
+
+    const declared = Number(fileRes.headers.get('content-length') || 0);
+    if (declared > MAX_MEDIA_BYTES) return { ok: false, error: 'too_large' };
+
+    const buffer = Buffer.from(await fileRes.arrayBuffer());
+    if (buffer.length > MAX_MEDIA_BYTES) return { ok: false, error: 'too_large' };
+
+    return {
+      ok: true,
+      buffer,
+      mimeType: fileRes.headers.get('content-type') || 'audio/ogg',
+    };
+  } catch (err) {
+    console.error('[whatsapp] media download failed:', err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
 /** Up to 3 quick-reply buttons. Titles max 20 chars. */
 const buttons = (to, body, list) => callApi({
   to,
@@ -116,4 +157,4 @@ const list = (to, { header, body, footer, button, title, rows }) => callApi({
   },
 });
 
-module.exports = { text, template, buttons, list, markRead, callApi };
+module.exports = { text, template, buttons, list, markRead, callApi, downloadMedia };

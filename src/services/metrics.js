@@ -9,6 +9,10 @@ const counters = {
   messages: 0, // "leave a message" submissions saved
   aiReplies: 0,
   aiFailures: 0,
+  transcriptions: 0,
+  handoffs: 0,
+  followupsSent: 0,
+  groupSkips: 0,
 };
 
 const inc = (key, amount = 1) => {

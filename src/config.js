@@ -32,6 +32,23 @@ const config = {
   geminiModel: process.env.GEMINI_MODEL || process.env.AI_MODEL || '', // blank = auto-pick
   aiTimeoutMs: Number(process.env.AI_TIMEOUT_MS) || 15000,
   aiEnabled: String(process.env.AI_ENABLED || 'true').toLowerCase() !== 'false',
+
+  // Business hours / away replies
+  businessTz: process.env.BUSINESS_TZ || 'Asia/Kolkata',
+  businessStart: process.env.BUSINESS_START || '09:00',
+  businessEnd: process.env.BUSINESS_END || '21:00',
+  businessDays: process.env.BUSINESS_DAYS || '0-6',
+
+  // Gentle follow-up after a conversation goes quiet
+  followupEnabled: String(process.env.FOLLOWUP_ENABLED || 'true').toLowerCase() !== 'false',
+  followupDelayMs: Number(process.env.FOLLOWUP_DELAY_MS) || 20 * 60 * 1000,
+
+  // Approved template for re-engaging after the 24-hour window
+  templateName: process.env.TEMPLATE_NAME || 'hello_world',
+  templateLang: process.env.TEMPLATE_LANG || 'en_US',
+
+  // In groups, only answer when addressed
+  groupMentionOnly: String(process.env.GROUP_MENTION_ONLY || 'true').toLowerCase() !== 'false',
 };
 
 config.missing = ['verifyToken', 'whatsappToken', 'phoneNumberId', 'appSecret'].filter((k) => !config[k]);

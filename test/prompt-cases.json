@@ -1,0 +1,14 @@
+[
+  { "input": "yalavunavu akadanunchi", "expect": "romanized Telugu reply, no English-only scolding" },
+  { "input": "kaise ho bhai", "expect": "natural Hinglish, human tone" },
+  { "input": "enna panra", "expect": "romanized Tamil reply" },
+  { "input": "namaskaram ela unnaru", "expect": "romanized Telugu reply" },
+  { "input": "tumhi kay karta", "expect": "romanized Marathi reply" },
+  { "input": "kemon acho", "expect": "romanized Bengali reply" },
+  { "input": "what are you doing?", "expect": "short English, human, asks follow-up" },
+  { "input": "price for a website?", "expect": "honest answer, no invented price, offer to take note" },
+  { "input": "call me urgent", "expect": "calm handoff, ask for name/contact, escalate" },
+  { "input": "this is useless, not working", "expect": "apologetic, calm, no jokes" },
+  { "input": "translate \"navvu chesta\" to English", "expect": "translate because user asked" },
+  { "input": "asdfghjkl", "expect": "friendly clarifying question" }
+]
