@@ -498,7 +498,7 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
 test('greetings, capability questions, and name questions get distinct direct replies without AI', async () => {
   const inputs = [
     { text: 'Hi', id: 'wamid.direct1', pattern: /Hi! How can I help\?/i },
-    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /share the owner's work and contact details/i },
+    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /answer questions about the owner's work and contact details/i },
     { text: 'Name', id: 'wamid.direct3', pattern: /help on behalf of the owner/i },
   ];
 
@@ -516,7 +516,8 @@ test('greetings, capability questions, and name questions get distinct direct re
 
 test('common typo, location, conversation, and availability questions get grounded direct answers', async () => {
   const inputs = [
-    { text: 'What ca you do for me?', pattern: /share the owner's work and contact details/i },
+    { text: 'What ca you do for me?', pattern: /answer questions about the owner's work and contact details/i },
+    { text: 'What doyou do?', pattern: /answer questions about the owner's work and contact details/i },
     { text: 'Where are you?', pattern: /listed location is India; no city is specified/i },
     { text: 'I want to talk with you', pattern: /what would you like to talk about/i },
     { text: 'Which time are you available?', pattern: /don’t have confirmed personal availability/i },
@@ -530,11 +531,11 @@ test('common typo, location, conversation, and availability questions get ground
   }
 });
 
-test('work and follow-up questions use profile facts instead of the generic fallback', async () => {
-  await bot.handleMessage(msg(USER, 'What do you do?', 'wamid.work1'));
+test('owner work and follow-up questions use profile facts instead of the generic fallback', async () => {
+  await bot.handleMessage(msg(USER, 'What do you do for work?', 'wamid.work1'));
   const workReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
   assert.ok(workReply);
-  assert.match(workReply.body, /developer and creator/i);
+  assert.match(workReply.body, /Developer \/ Creator/i);
   assert.doesNotMatch(workReply.body, /I can share information about the owner's work and projects/i);
 
   await bot.handleMessage(msg(USER, 'What more?', 'wamid.work2'));

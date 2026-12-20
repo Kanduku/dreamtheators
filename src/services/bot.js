@@ -438,7 +438,7 @@ function ownerLabel() {
 }
 
 function faqDirectReply(text) {
-  const t = String(text || '').toLowerCase().trim();
+  const t = nlu.normalizeText(text).toLowerCase();
   if (!t) return null;
   if (/^(hi|hello|hey|good morning|good afternoon|good evening)( there)?[!. ]*$/.test(t)) {
     return "Hi! How can I help? You can ask about the owner's work, projects, or contact details.";
@@ -455,13 +455,10 @@ function faqDirectReply(text) {
     if (role) return `The owner works as a ${role.toLowerCase()}. I don’t have more verified project details to share, but I can provide contact information or pass a question along. Which would help?`;
     return `I can share verified details about the owner's work or contact information, or pass a question along. What would you like to know more about?`;
   }
-  if (/\b(what do you do for me|what c(?:an|a)n? you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/.test(t)) {
-    return "I can share the owner's work and contact details, answer general questions, pass along a message, or submit an appointment request for the owner to confirm. What would help?";
-  }
   if (/^(?:i want|i would like|i'd like)\s+to\s+(?:talk|chat)\s+(?:with|to)\s+you[?.! ]*$/i.test(t)) {
     return 'Of course—what would you like to talk about? I can also pass a message to the owner if you would like to speak with them.';
   }
-  if (/\b(what do you do|what do you do for work|what kind of work do you do|what is your work|what services do you offer)\b/.test(t)) {
+  if (/\b(what do you do for work|what kind of work do you do|what is your work|what does (the )?owner do|what is the owner's (job|profession))\b/.test(t)) {
     const role = profileValue(C.PROFILE.role).replace(/\s*\/\s*/g, ' and ');
     const about = profileValue(C.PROFILE.about);
     const projects = C.PROFILE.projects
@@ -475,6 +472,9 @@ function faqDirectReply(text) {
       return `I don’t have enough verified information about the owner's work to answer accurately yet. I can share contact details or pass your question along.`;
     }
     return `${details.join(' ')} I can share more about a specific project or help with an inquiry. What would you like to know?`;
+  }
+  if (/\b(what do you do(?: for me)?|what c(?:an|a)n? you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/.test(t)) {
+    return "I can answer questions about the owner's work and contact details, pass along a message, and submit appointment requests for the owner to confirm. What would help?";
   }
   if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
   if (/^(?:where are you|where is the owner|where are you located|what is your location|where do you live)[?!. ]*$/i.test(t)) {

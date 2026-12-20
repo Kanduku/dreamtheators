@@ -16,7 +16,8 @@ const INTENT_RULES = [
   { intent: 'projects', confidence: 0.91, pattern: /\b(project|projects|portfolio|github|built|build|made|apps?|websites?)\b/i },
   { intent: 'availability', confidence: 0.9, pattern: /\b(hours|availability|available|when.*(reply|respond|available))\b/i },
   { intent: 'owner_profile', confidence: 0.9, pattern: /^(about|profile)$|\b(about (you|yourself|the owner)|who are you|who is this|your profile|tell me about you)\b/i },
-  { intent: 'capabilities', confidence: 0.9, pattern: /\b(what do you do for me|what c(?:an|a)n? you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/i },
+  { intent: 'owner_profile', confidence: 0.9, pattern: /\b(what do you do for work|what kind of work do you do|what is your work|what does (the )?owner do|what is the owner's (job|profession))\b/i },
+  { intent: 'capabilities', confidence: 0.9, pattern: /\b(what do you do(?: for me)?|what c(?:an|a)n? you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/i },
   { intent: 'greeting', confidence: 0.99, pattern: /^(hi|hello|hey|good morning|good afternoon|good evening)( there)?[!. ]*$/i },
   { intent: 'gratitude', confidence: 0.96, pattern: /^(thanks|thank you|thx|many thanks)[!. ]*$/i },
 ];
@@ -27,7 +28,7 @@ const URGENT_TERMS = /\b(urgent|asap|emergency|call me|call now|speak to (a )?hu
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'what', 'when', 'where', 'which', 'who', 'how', 'are', 'is', 'was', 'do', 'does', 'can', 'could', 'would', 'you', 'your', 'this', 'that', 'about', 'please', 'tell', 'me']);
 
 function normalizeText(text) {
-  return String(text || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+  return String(text || '').normalize('NFKC').replace(/\bdoyou\b/gi, 'do you').replace(/\s+/g, ' ').trim();
 }
 
 function tokenize(text) {
