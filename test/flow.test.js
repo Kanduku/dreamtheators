@@ -157,6 +157,29 @@ test('unsupported message type is handled gracefully', async () => {
   assert.ok(owner);
 });
 
+test('Hindi voice-note owner alert contains only the English translation', async () => {
+  const originalDownload = wa.downloadMedia;
+  const originalTranscribe = ai.transcribeAudio;
+  const originalTranslate = ai.translateToEnglish;
+  const originalApiKey = config.geminiApiKey;
+  wa.downloadMedia = async () => ({ ok: true, buffer: Buffer.from('audio'), mimeType: 'audio/ogg' });
+  ai.transcribeAudio = async () => 'मुझे अपने प्रोजेक्ट के बारे में बताइए';
+  ai.translateToEnglish = async () => 'Please tell me about your project.';
+  config.geminiApiKey = 'test-key';
+  try {
+    await bot.handleMessage({ from: USER, id: 'wamid.audio1', type: 'audio', audio: { id: 'media1', mime_type: 'audio/ogg' } });
+    const alert = calls.find((call) => call.type === 'text' && call.to === config.ownerPhone && /English translation:/.test(call.body));
+    assert.ok(alert);
+    assert.match(alert.body, /Please tell me about your project\./);
+    assert.doesNotMatch(alert.body, /[\u0900-\u097f]/);
+  } finally {
+    wa.downloadMedia = originalDownload;
+    ai.transcribeAudio = originalTranscribe;
+    ai.translateToEnglish = originalTranslate;
+    config.geminiApiKey = originalApiKey;
+  }
+});
+
 test('unknown free-form message gets a human reply (no AI configured)', async () => {
   await bot.handleMessage(msg(USER, 'quartz pricing schedule?', 'wamid.u1'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
@@ -194,11 +217,16 @@ test('phone request does not expose unconfigured profile placeholders', async ()
 });
 
 test('unknown free-form message uses AI reply when available', async () => {
-  ai.generateReply = async (text) => 'Sure thing — ' + text;
+  let receivedIntent;
+  ai.generateReply = async (text, _phone, options) => {
+    receivedIntent = options.nlu.intent;
+    return 'Sure thing — ' + text;
+  };
   await bot.handleMessage(msg(USER, 'quantum banana telescope?', 'wamid.ai1'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
   assert.match(reply.body, /Sure thing/);
+  assert.equal(receivedIntent, 'question');
 });
 
 test('AI failure falls back to a human reply', async () => {

@@ -1,14 +1,12 @@
 /**
- * Session store (durable + Redis-aware).
- * - Redis: optional shared state for deployments that configure it.
- * - SQLite (node:sqlite available): durable local.
+ * Session store backed by MongoDB in production, with local SQLite/JSON fallback.
  * - JSON file fallback: single-instance local.
  */
 const fs = require('fs');
 const path = require('path');
 const config = require('../config');
 const db = require('./db');
-const redis = require('./redis');
+const mongo = require('./mongo');
 const { logger } = require('../utils/logger');
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
@@ -16,13 +14,11 @@ const sessions = new Map(); // memory mirror
 const timers = new Map();
 let onExpire = null;
 
-const rkey = (phone) => `session:${phone}`;
-
 function file() { return path.join(config.dataDir, 'sessions.json'); }
 function ensureDir() { fs.mkdirSync(config.dataDir, { recursive: true }); }
 
 async function persistToFile() {
-  if (db.getMode() === 'sqlite' || redis.isEnabled()) return;
+  if (mongo.isEnabled() || db.getMode() === 'sqlite') return;
   ensureDir();
   const data = Object.fromEntries(sessions);
   const tmp = file() + '.tmp';
@@ -34,7 +30,7 @@ async function persistToFile() {
 function persist() { void persistToFile(); }
 
 function loadFromFile() {
-  if (db.getMode() === 'sqlite' || redis.isEnabled()) return;
+  if (mongo.isEnabled() || db.getMode() === 'sqlite') return;
   try {
     const raw = fs.readFileSync(file(), 'utf8');
     const data = JSON.parse(raw);
@@ -48,13 +44,13 @@ function loadFromFile() {
 function clearTimer(phone) { const t = timers.get(phone); if (t) clearTimeout(t); timers.delete(phone); }
 function schedule(phone) {
   clearTimer(phone);
+  if (mongo.isEnabled()) return;
   const t = setTimeout(async () => {
     const session = await get(phone);
     if (!session) return;
     sessions.delete(phone);
     timers.delete(phone);
-    if (redis.isEnabled()) await redis.del(rkey(phone));
-    else if (db.getMode() === 'sqlite') db.kvDelete('sessions', phone);
+    if (db.getMode() === 'sqlite') db.kvDelete('sessions', phone);
     else persist();
     if (typeof onExpire === 'function') { try { await onExpire(phone, session); } catch (err) { logger.error({ err: err.message }, 'sessions.expire_handler_failed'); } }
   }, SESSION_TTL_MS);
@@ -65,10 +61,18 @@ function schedule(phone) {
 function setExpireHandler(fn) { onExpire = fn; }
 
 async function get(phone) {
-  if (redis.isEnabled()) {
-    const session = await redis.getJson(rkey(phone));
-    if (!session) { sessions.delete(phone); clearTimer(phone); return null; }
-    sessions.set(phone, session);
+  if (mongo.isEnabled()) {
+    const collection = await mongo.collection('sessions');
+    const record = await collection.findOne({ _id: phone, expiresAt: { $gt: new Date() } });
+    if (!record) {
+      await collection.deleteOne({ _id: phone });
+      sessions.delete(phone);
+      clearTimer(phone);
+      return null;
+    }
+    const session = { ...record };
+    delete session._id;
+    delete session.expiresAt;
     return session;
   }
   if (db.getMode() === 'sqlite') {
@@ -86,8 +90,16 @@ async function get(phone) {
 async function set(phone, patch) {
   const current = (await get(phone)) || { phone, step: null, data: {} };
   const next = { ...current, ...patch, phone, updatedAt: Date.now() };
-  sessions.set(phone, next);
-  if (redis.isEnabled()) await redis.setJson(rkey(phone), next, SESSION_TTL_MS);
+  if (mongo.isEnabled()) sessions.delete(phone);
+  else sessions.set(phone, next);
+  if (mongo.isEnabled()) {
+    const collection = await mongo.collection('sessions');
+    await collection.replaceOne(
+      { _id: phone },
+      { ...next, _id: phone, expiresAt: new Date(Date.now() + SESSION_TTL_MS) },
+      { upsert: true },
+    );
+  }
   else if (db.getMode() === 'sqlite') db.kvSet('sessions', phone, next, SESSION_TTL_MS);
   else persist();
   schedule(phone);
@@ -96,7 +108,7 @@ async function set(phone, patch) {
 
 async function clear(phone) {
   sessions.delete(phone); clearTimer(phone);
-  if (redis.isEnabled()) await redis.del(rkey(phone));
+  if (mongo.isEnabled()) await (await mongo.collection('sessions')).deleteOne({ _id: phone });
   else if (db.getMode() === 'sqlite') db.kvDelete('sessions', phone);
   else persist();
 }

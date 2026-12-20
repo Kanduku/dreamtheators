@@ -25,11 +25,13 @@ const config = {
   graphVersion: String(raw.GRAPH_VERSION || 'v25.0').trim(),
   ownerPhone: normalizePhone(raw.OWNER_PHONE),
   dataDir: String(raw.DATA_DIR || './data-store').trim(),
+  mongoUri: raw.NODE_ENV === 'test' ? '' : String(raw.MONGODB_URI || '').trim(),
+  mongoDatabase: 'dream_theaters_bot',
 
   geminiApiKey: String(raw.GEMINI_API_KEY || '').trim(),
-  geminiModel: 'gemini-3.8-flash',
-  aiTimeoutMs: 15000,
-  aiEnabled: true,
+  geminiModel: String(raw.GEMINI_MODEL || 'gemini-3.5-flash').trim(),
+  aiTimeoutMs: Math.max(1000, Number(raw.AI_TIMEOUT_MS) || 15000),
+  aiEnabled: !/^(false|0|no)$/i.test(String(raw.AI_ENABLED || 'true').trim()),
   aiTemperature: 0.2,
   aiConcurrency: 2,
   waSendConcurrency: 5,
@@ -49,13 +51,14 @@ const config = {
   messageRetentionDays: 30,
   privacyNotice: 'Your messages may be stored to help the owner respond. Type "delete my data" to remove your saved conversation data.',
   sentryDsn: '',
-  redisUrl: '',
   logLevel: raw.NODE_ENV === 'test' ? 'silent' : 'info',
   envErrors: envCheck.errors,
 };
 
-config.missing = ['verifyToken', 'whatsappToken', 'phoneNumberId', 'appSecret'].filter((key) => !config[key]);
 config.isProduction = raw.NODE_ENV === 'production' || raw.RENDER === 'true';
+config.missing = ['verifyToken', 'whatsappToken', 'phoneNumberId', 'appSecret']
+  .concat(config.isProduction ? ['mongoUri'] : [])
+  .filter((key) => !config[key]);
 config.strict = config.isProduction;
 
 module.exports = config;

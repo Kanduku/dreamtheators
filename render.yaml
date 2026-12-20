@@ -21,5 +21,13 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash
+      - key: AI_ENABLED
+        value: "true"
+      - key: AI_TIMEOUT_MS
+        value: "15000"
+      - key: MONGODB_URI
+        sync: false
       - key: OWNER_PHONE
         sync: false

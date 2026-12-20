@@ -6,8 +6,11 @@ const config = require('../config');
 const metrics = require('./metrics');
 const C = require('../data/content');
 const ai = require('./ai');
+const nlu = require('./nlu');
 const followup = require('./followup');
 const memory = require('./memory');
+const knowledge = require('./knowledge');
+const mongo = require('./mongo');
 const { maskPhone } = require('../utils/format');
 const { logger } = require('../utils/logger');
 
@@ -22,7 +25,7 @@ const MAX_NAME_LEN = 80;
 const MAX_MESSAGE_LEN = 1000;
 const MAX_CONTACT_LEN = 120;
 
-// Per-sender rate limit. Uses Redis when available so multiple instances share limits.
+// In-process rate limit; durable sender ordering is enforced by the Mongo queue worker.
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_MAX = 12;
 const RATE_MIN_INTERVAL_MS = 1200;
@@ -32,23 +35,6 @@ let rateLimitEnabled = process.env.NODE_ENV !== 'test';
 async function rateLimit(phone) {
   if (!rateLimitEnabled) return 'ok';
   const key = String(phone || 'unknown');
-  // Shared limiter across instances
-  if (config.redisUrl) {
-    try {
-      const redis = require('./redis');
-      const c = await redis.getClient();
-      if (c) {
-        const minKey = `rl:min:${key}`;
-        const min = await c.set(minKey, '1', 'PX', RATE_MIN_INTERVAL_MS, 'NX');
-        if (min !== 'OK') return 'slow';
-        const n = await c.incr(`rl:win:${key}`);
-        if (n === 1) await c.pexpire(`rl:win:${key}`, RATE_WINDOW_MS);
-        return n > RATE_MAX ? 'limit' : 'ok';
-      }
-    } catch (err) {
-      logger.warn({ err: err.message }, 'rate.redis_fallback');
-    }
-  }
   // In-memory fallback (single instance)
   const now = Date.now();
   const entry = rate.get(key) || { count: 0, reset: now + RATE_WINDOW_MS, last: 0 };
@@ -93,18 +79,17 @@ function parseInput(msg) {
 
 const MENU_IDS = new Set(['about', 'projects', 'contact', 'message', 'help', 'menu']);
 
-function keywordIntent(t) {
-  const s = String(t || '').toLowerCase().trim();
-  if (!s) return null;
-  // Only real actions stay deterministic. Greetings/small talk/about/etc. are
-  // handled conversationally by Gemini so the chat feels human.
-  if (/^menu\b/.test(s)) return 'menu';
-  if (/\b(help|options|commands|what can you do|how does this work)\b/.test(s)) return 'help';
-  if (/\b(about|who are you|who is this|intro|profile|yourself|tell me about)\b/.test(s)) return 'about';
-  if (/\b(project|projects|work|portfolio|github|built|build|made|apps?|websites?)\b/.test(s)) return 'projects';
-  if (/\b(contact|email|phone|social|linkedin|instagram|website|whatsapp number)\b/.test(s)) return 'contact';
-  if (/\b(message|leave a message|leave msg|send message|leave a note|talk to|reach out|ping|dm)\b/.test(s)) return 'message';
-  return null;
+function keywordIntent(t, analysis = nlu.analyze(t)) {
+  if (analysis.confidence < 0.85) return null;
+  const actionIntents = {
+    menu: 'menu',
+    help: 'help',
+    owner_profile: 'about',
+    projects: 'projects',
+    contact: 'contact',
+    message_request: 'message',
+  };
+  return actionIntents[analysis.intent] || null;
 }
 
 function menuText() {
@@ -122,7 +107,7 @@ async function sendMenu(to) {
   });
   if (!result.ok) {
     console.warn('[bot] list menu failed, falling back to text menu');
-    await wa.text(to, menuText());
+    await reliableText(to, menuText());
   }
   return result;
 }
@@ -132,7 +117,7 @@ async function safeMarkRead(messageId) {
   try {
     const result = await wa.markRead(messageId);
     if (!result?.ok) {
-      logger.warn({ status: result?.status, error: result?.error }, 'whatsapp.mark_read_failed');
+      logger.warn({ status: result?.status, error: result?.data?.error?.message || result?.error, code: result?.data?.error?.code }, 'whatsapp.mark_read_failed');
     }
   } catch (err) {
     logger.warn({ err: err.message }, 'whatsapp.mark_read_failed');
@@ -140,8 +125,18 @@ async function safeMarkRead(messageId) {
 }
 
 async function safeSend(to, body) {
+  return reliableText(to, body);
+}
+
+async function reliableText(to, body) {
   const result = await wa.text(to, body);
-  if (!result.ok) console.warn('[bot] send failed', { to: maskPhone(to) });
+  if (!result.ok) {
+    logger.error({ to: maskPhone(to), status: result.status, code: result.data?.error?.code, error: result.data?.error?.message || result.error }, 'whatsapp.send_failed');
+    throw Object.assign(new Error('WhatsApp message delivery failed'), {
+      name: 'WhatsAppDeliveryError',
+      code: result.status || result.error || 'send_failed',
+    });
+  }
   return result;
 }
 
@@ -201,17 +196,6 @@ function isWithinBusinessHours(date = new Date()) {
   return minutes >= startMin && minutes < endMin;
 }
 
-function detectSentiment(text) {
-  const s = String(text || '').toLowerCase();
-  if (!s) return 'neutral';
-  if (/\b(angry|upset|frustrated|bad|terrible|worst|useless|stupid|hate|scam|fraud|cheat|not working|broken|rude|wtf)\b/.test(s)) return 'negative';
-  return 'neutral';
-}
-
-function isUrgent(text) {
-  return /\b(urgent|asap|emergency|call me|call now|speak to (a )?human|real person|manager|escalate|immediately|help me now)\b/i.test(String(text || ''));
-}
-
 function isGroupMessage(msg) {
   const jid = String(msg?.context?.from || msg?.from || '');
   return /@g\.us$/.test(jid) || msg?.chat_type === 'group';
@@ -228,9 +212,10 @@ async function handleUrgentHandoff(to, text) {
   metrics.inc('handoffs');
   await safeSend(to, "I hear you. I’ll get this in front of the owner now. Can you share your name and best way to reach you?\n\nOr just type *message* to leave the details.");
   if (config.ownerPhone && !isOwner(to)) {
-    await wa.text(config.ownerPhone,
+    await reliableText(config.ownerPhone,
       `🔴 *Urgent / human request*\nFrom: +${to}\nMessage: ${String(text || '').slice(0, 400)}\n\nReply to them directly on WhatsApp.`);
   }
+  await knowledge.recordUnanswered({ phone: to, text, category: 'human handoff', reason: 'urgent or human assistance requested' });
   return 'urgent_handoff';
 }
 
@@ -282,6 +267,12 @@ function faqDirectReply(text) {
 }
 
 async function handleFreeform(to, text, options = {}) {
+  const approved = await knowledge.findApproved(text);
+  if (approved?.answer) {
+    await safeSend(to, approved.answer);
+    return 'approved_knowledge';
+  }
+
   const direct = faqDirectReply(text);
   if (direct) {
     await safeSend(to, direct);
@@ -295,6 +286,16 @@ async function handleFreeform(to, text, options = {}) {
     }
     const reply = await generateReplyLimited(text, to, options);
     if (reply) {
+      const metadata = ai.getLastReplyMetadata(to);
+      if (metadata?.needsClarification || metadata?.suggestHumanHandoff) {
+        await knowledge.recordUnanswered({
+          phone: to,
+          text,
+          category: metadata.suggestHumanHandoff ? 'AI suggested human handoff' : 'AI requested clarification',
+          reason: metadata.reason || 'Flagged by Gemini for owner review',
+          suggestedReply: reply,
+        });
+      }
       const quick = quickRepliesFor(text);
       if (quick.length) {
         const r = await wa.buttons(to, reply, quick);
@@ -309,13 +310,20 @@ async function handleFreeform(to, text, options = {}) {
 
   // Keep the fallback useful without claiming an answer when Gemini is unavailable.
   const fallback = "I’m not able to answer that confidently right now. I can still share information about the owner's work, projects, and contact details, or pass a message to them. What would you prefer?";
+  await knowledge.recordUnanswered({
+    phone: to,
+    text,
+    category: 'AI reply unavailable',
+    reason: !config.aiEnabled ? 'AI replies are disabled' : config.geminiApiKey ? 'Gemini returned no validated reply' : 'Gemini API key is not configured',
+    suggestedReply: '',
+  });
   await safeSend(to, fallback);
   return 'human_fallback';
 }
 
-function lastMessages(limit = 5) {
+async function lastMessages(limit = 5) {
   try {
-    return messages.listRecent(limit);
+    return await messages.listRecent(limit);
   } catch (err) {
     console.error('[bot] could not read messages:', err.message);
     return [];
@@ -328,7 +336,7 @@ async function handleOwnerCommand(to, text) {
   const arg = parts.slice(1).join(' ').trim();
   if (cmd === '/stats') {
     const m = metrics.snapshot();
-    return wa.text(to,
+    return reliableText(to,
       `📊 *Bot stats*\n${C.LINE}\n` +
       `Messages in: ${m.messagesIn}\nHandled: ${m.messagesHandled}\nSaved messages: ${m.messages}\n` +
       `Flow completed: ${m.messageFlowCompleted}\nFlow abandoned: ${m.messageFlowAbandoned}\n` +
@@ -337,25 +345,44 @@ async function handleOwnerCommand(to, text) {
       `Uptime: ${Math.round(process.uptime())}s`);
   }
   if (cmd === '/inbox' || cmd === '/last') {
-    const rows = lastMessages(5);
-    if (!rows.length) return wa.text(to, 'Inbox is empty.');
+    const rows = await lastMessages(5);
+    if (!rows.length) return reliableText(to, 'Inbox is empty.');
     const body = rows.map((r) => `• ${r.id} [${r.status || 'new'}] (${r.name || 'unknown'})\n  ${String(r.message || '').slice(0, 80)}`).join('\n\n');
-    return wa.text(to, `📥 *Recent messages*\n${C.LINE}\n${body}`);
+    return reliableText(to, `📥 *Recent messages*\n${C.LINE}\n${body}`);
   }
   if (cmd === '/handled') {
-    if (!arg) return wa.text(to, 'Usage: /handled <MSG-ID>');
-    const ok = messages.markHandled(arg);
-    return wa.text(to, ok ? `Marked ${arg} as handled.` : `Could not find ${arg}.`);
+    if (!arg) return reliableText(to, 'Usage: /handled <MSG-ID>');
+    const ok = await messages.markHandled(arg);
+    return reliableText(to, ok ? `Marked ${arg} as handled.` : `Could not find ${arg}.`);
   }
   if (cmd === '/delete') {
-    if (!arg) return wa.text(to, 'Usage: /delete <MSG-ID>');
-    const row = messages.getById(arg);
-    if (!row) return wa.text(to, `Could not find ${arg}.`);
-    const deleted = typeof messages.deleteById === 'function' ? messages.deleteById(arg) : messages.markHandled(arg);
-    return wa.text(to, deleted ? `Deleted ${arg}.` : `Could not delete ${arg}.`);
+    if (!arg) return reliableText(to, 'Usage: /delete <MSG-ID>');
+    const row = await messages.getById(arg);
+    if (!row) return reliableText(to, `Could not find ${arg}.`);
+    const deleted = typeof messages.deleteById === 'function' ? await messages.deleteById(arg) : await messages.markHandled(arg);
+    return reliableText(to, deleted ? `Deleted ${arg}.` : `Could not delete ${arg}.`);
+  }
+  if (cmd === '/unanswered') {
+    const rows = await knowledge.listUnanswered(5);
+    if (!rows.length) return reliableText(to, 'There are no unanswered questions waiting for review.');
+    const body = rows.map((row) => `ID: ${row._id}\nFrom: ${row.masked_phone}\nQuestion: ${String(row.message_text || '').slice(0, 300)}\nReason: ${row.reason}`).join('\n\n');
+    return reliableText(to, `📥 *Questions awaiting approval*\n${body}\n\nApprove with: /approve <ID> | <English answer>`);
+  }
+  if (cmd === '/approve') {
+    const match = text.match(/^\/approve\s+(\S+)\s*\|\s*([\s\S]+)$/i);
+    if (!match) return reliableText(to, 'Usage: /approve <ID> | <English answer>');
+    const [, id, answer] = match;
+    if (!ai.isEnglishReply(answer)) return reliableText(to, 'Please provide the approved answer in English only. No answer was saved.');
+    try {
+      await knowledge.approve(id, answer, to);
+      return reliableText(to, 'Approved. This answer is now available as grounded bot knowledge.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'learning.approval_failed');
+      return reliableText(to, 'I could not approve that answer. Check the ID and try again.');
+    }
   }
   if (cmd === '/help' || cmd === '/commands') {
-    return wa.text(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/handled <id> - mark a message handled\n/delete <id> - delete/mark handled\n/help - this message');
+    return reliableText(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/unanswered - review unclear questions\n/approve <ID> | <English answer> - approve a saved answer\n/handled <id> - mark a message handled\n/delete <id> - delete/mark handled\n/help - this message');
   }
   return null;
 }
@@ -380,7 +407,7 @@ async function handleMessageInner(msg) {
     }
 
     logEvent('message_in', { from: maskPhone(to), type: msg.type, hasId: Boolean(input.id), owner });
-    void followup.cancel(to);
+    await followup.cancel(to);
 
     const limited = await rateLimit(to);
     if (limited !== 'ok') {
@@ -418,23 +445,22 @@ async function handleMessageInner(msg) {
       t = transcript.toLowerCase();
       logEvent('audio_transcribed', { from: maskPhone(to) });
       if (config.ownerPhone && !owner) {
-        const label = config.replyLanguageMode === 'english_only'
-          ? 'Voice note transcript (original language, for owner review):'
-          : 'Voice note transcript:';
-        await wa.text(config.ownerPhone, `🎙️ *Voice note from +${to}*
-${label}
-${transcript.slice(0, 500)}`);
+        const translation = await ai.translateToEnglish(transcript);
+        await reliableText(config.ownerPhone, `🎙️ *Voice note from +${to}*
+English translation:
+${translation.slice(0, 500)}`);
       }
     }
+    const understanding = nlu.analyze(input.text);
 
     // Privacy: allow users to delete their stored data.
     if (/^(delete my data|delete my info|privacy)$/i.test(input.text.trim())) {
       if (/^privacy$/i.test(input.text.trim())) {
         await safeSend(to, config.privacyNotice);
       } else {
-        memory.remove(to);
+        await memory.remove(to);
         ai.clearHistory(to);
-        const deleted = messages.deleteForPhone(to);
+        const deleted = await messages.deleteForPhone(to);
         await sessions.clear(to);
         await safeSend(to, `Your saved conversation data has been removed.${deleted ? ` (${deleted} message record(s) deleted)` : ''}`);
       }
@@ -443,7 +469,7 @@ ${transcript.slice(0, 500)}`);
     }
 
     if (owner && t.startsWith('/')) {
-      const handled = await handleOwnerCommand(to, t);
+      const handled = await handleOwnerCommand(to, input.text);
       if (handled) {
         metrics.inc('messagesHandled');
         logEvent('owner_command', { from: maskPhone(to), command: t.split(/\s+/)[0] });
@@ -456,7 +482,7 @@ ${transcript.slice(0, 500)}`);
       metrics.inc('messagesHandled');
       await safeSend(to, "I can only read text or voice notes at the moment. Please send your message as text and I will assist you.");
       if (config.ownerPhone && !owner) {
-        await wa.text(config.ownerPhone,
+        await reliableText(config.ownerPhone,
           `🔔 *Non-text message received*
 From: +${to}
 Type: ${input.mediaType || input.type}
@@ -486,7 +512,7 @@ Message ID: ${msg.id || '-'}
     const session = await sessions.get(to);
 
     // Inside a flow, free text answers the current question; only "menu"/a menu tap breaks out.
-    if (!intent && (!session || t === 'menu')) intent = keywordIntent(t);
+    if (!intent && (!session || t === 'menu')) intent = keywordIntent(t, understanding);
 
     if (intent && session) {
       await sessions.clear(to);
@@ -497,11 +523,11 @@ Message ID: ${msg.id || '-'}
     if (!intent && session) {
       await continueMessageFlow(to, session, input);
       metrics.inc('messagesHandled');
-      void followup.schedule(to, "Just checking in. If you would like to continue, I am here to assist you.");
+      await followup.schedule(to, "Just checking in. If you would like to continue, I am here to assist you.");
       return;
     }
 
-    if (!intent && isUrgent(input.text) && !owner) {
+    if (!intent && understanding.urgent && !owner) {
       const outcome = await handleUrgentHandoff(to, input.text);
       metrics.inc('messagesHandled');
       logEvent('handled', { from: maskPhone(to), intent: outcome });
@@ -512,30 +538,41 @@ Message ID: ${msg.id || '-'}
     switch (intent) {
       case 'menu':
         await sendMenu(to);
-        void followup.cancel(to);
+        await followup.cancel(to);
         break;
       case 'message':
         await startMessageFlow(to);
         outcome = 'message_flow_start';
-        void followup.cancel(to);
+        await followup.cancel(to);
         break;
       default: {
-        const options = { away: !isWithinBusinessHours(), sentiment: detectSentiment(input.text) };
+        const options = { away: !isWithinBusinessHours(), sentiment: understanding.sentiment, nlu: understanding };
         outcome = await handleFreeform(to, input.text, options);
-        void followup.schedule(to);
+        await followup.schedule(to);
       }
     }
 
     metrics.inc('messagesHandled');
-    logEvent('handled', { from: maskPhone(to), intent: outcome });
+    logEvent('handled', {
+      from: maskPhone(to),
+      intent: outcome,
+      nluIntent: understanding.intent,
+      nluConfidence: understanding.confidence,
+    });
   } catch (err) {
-    console.error('[bot] handleMessage failed:', err);
+    logger.error({ err: err.name, code: err.code }, 'bot.handle_message_failed');
     try {
       const to = msg?.from;
-      if (to) await wa.text(to, "I apologize, but something went wrong on my side. Please try again in a moment.");
-    } catch (_) {
-      // last resort: nothing more we can do
+      if (err?.name === 'WhatsAppDeliveryError') throw err;
+      if (to) {
+        const result = await wa.text(to, "I apologize, but something went wrong on my side. Please try again in a moment.");
+        if (!result.ok) throw Object.assign(new Error('WhatsApp error reply delivery failed'), { name: 'WhatsAppDeliveryError', code: result.status || result.error });
+      }
+    } catch (sendErr) {
+      logger.error({ err: sendErr.name, code: sendErr.code }, 'bot.error_reply_failed');
+      throw sendErr;
     }
+    throw err;
   }
 }
 
@@ -605,9 +642,12 @@ function summary(d) {
 }
 
 async function finalise(to, s) {
-  await sessions.clear(to);
   const d = s.data;
-  const id = `MSG-${randomBytes(4).toString('hex').toUpperCase()}`;
+  const id = d.submissionId || `MSG-${randomBytes(4).toString('hex').toUpperCase()}`;
+  if (!d.submissionId) {
+    d.submissionId = id;
+    await sessions.set(to, { step: 'confirm', data: d });
+  }
 
   const saved = await messages.saveMessage({
     id,
@@ -618,6 +658,8 @@ async function finalise(to, s) {
     createdAt: new Date().toISOString(),
   });
 
+  if (!saved && mongo.isEnabled()) throw new Error('MongoDB did not persist the message submission');
+  await sessions.clear(to);
   const warn = saved ? '' : '\n\n_(There was an issue saving this message on my side, but it may still have been delivered.)_';
   await safeSend(to,
     `Your message has been received. I will get back to you as soon as possible.
@@ -626,7 +668,7 @@ Reference: *${id}*
 ${summary(d)}${warn}`);
 
   if (config.ownerPhone && !isOwner(to)) {
-    await wa.text(config.ownerPhone, `🔔 *New message ${id}*\n📱 +${to}\n\n${summary(d)}`);
+    await reliableText(config.ownerPhone, `🔔 *New message ${id}*\n📱 +${to}\n\n${summary(d)}`);
   }
 
   metrics.inc('messageFlowCompleted');

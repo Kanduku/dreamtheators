@@ -41,7 +41,6 @@ function createApp() {
         geminiModel: config.geminiModel,
         aiTemperature: config.aiTemperature,
         sentryEnabled: Boolean(config.sentryDsn),
-        redisEnabled: Boolean(config.redisUrl),
       };
       body.metrics = metrics.snapshot();
     }

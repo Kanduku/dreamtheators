@@ -1,7 +1,11 @@
 const config = require('../config');
 const metrics = require('./metrics');
 const db = require('./db');
+const mongo = require('./mongo');
 const ai = require('./ai');
+const { randomUUID } = require('crypto');
+const { logger } = require('../utils/logger');
+const { whatsappLimiter } = require('../utils/limit');
 
 const MAX_ATTEMPTS = 3;
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
@@ -22,13 +26,48 @@ function shouldRetryNetworkError(err) {
   return false;
 }
 
-async function callApi(payload, options = {}) {
+async function callApiRequest(payload, options = {}) {
   const { retryNetwork = false, kind = 'send' } = options;
+  const outboundId = randomUUID();
   if (!config.phoneNumberId || !config.whatsappToken) {
     metrics.inc('apiFailures');
     console.error('[whatsapp] WHATSAPP_TOKEN or PHONE_NUMBER_ID is not configured');
     return { ok: false, error: 'not_configured' };
   }
+
+  try {
+    if (mongo.isEnabled()) {
+      await (await mongo.collection('outbound_messages')).insertOne({
+        _id: outboundId,
+        recipient: String(payload.to || ''),
+        kind,
+        payload_type: payload.type || 'status',
+        status: 'sending',
+        created_at: new Date(),
+        updated_at: new Date(),
+      });
+    } else {
+      db.logOutbound({ id: outboundId, to: payload.to, kind, status: 'sending', payloadType: payload.type });
+    }
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'whatsapp.outbound_log_create_failed');
+    throw err;
+  }
+
+  const updateOutbound = async (patch) => {
+    try {
+      if (mongo.isEnabled()) {
+        await (await mongo.collection('outbound_messages')).updateOne(
+          { _id: outboundId },
+          { $set: { ...patch, updated_at: new Date() } },
+        );
+      } else if (patch.status) {
+        db.logOutbound({ id: outboundId, to: payload.to, kind, status: patch.status, waMessageId: patch.wa_message_id });
+      }
+    } catch (err) {
+      logger.error({ outboundId, err: err.name, code: err.code }, 'whatsapp.outbound_log_update_failed');
+    }
+  };
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     try {
@@ -48,14 +87,17 @@ async function callApi(payload, options = {}) {
           continue;
         }
         metrics.inc('apiFailures');
-        console.error('[whatsapp] API error', response.status, detail || JSON.stringify(data));
+        console.error('[whatsapp] API error', response.status, data.error?.code || 'unknown');
+        await updateOutbound({ status: 'failed', http_status: response.status, error_code: data.error?.code || null });
         return { ok: false, status: response.status, data };
       }
 
       const waMessageId = data?.messages?.[0]?.id || null;
-      if (waMessageId) {
-        try { db.logOutbound({ to: payload.to, kind, waMessageId, status: 'accepted', response: data }); } catch {}
-      }
+      await updateOutbound({
+        status: 'accepted',
+        ...(waMessageId && { wa_message_id: waMessageId }),
+        accepted_at: new Date(),
+      });
       return { ok: true, data, waMessageId };
     } catch (err) {
       const canRetry = retryNetwork && shouldRetryNetworkError(err) && attempt < MAX_ATTEMPTS;
@@ -66,11 +108,16 @@ async function callApi(payload, options = {}) {
       }
       metrics.inc('apiFailures');
       console.error('[whatsapp] request failed:', err.message);
+      await updateOutbound({ status: 'unknown', error_code: err.name || 'request_failed' });
       return { ok: false, error: err.message, ambiguous: !retryNetwork };
     }
   }
   metrics.inc('apiFailures');
   return { ok: false, error: 'exhausted' };
+}
+
+function callApi(payload, options = {}) {
+  return whatsappLimiter(() => callApiRequest(payload, options));
 }
 
 // WhatsApp text limit is 4096 chars; split on line breaks if needed.
@@ -97,6 +144,10 @@ async function text(to, body) {
     results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }, { retryNetwork: false, kind: 'text' }));
   }
   return { ok: results.every((result) => result.ok), results, waMessageIds: results.map((r) => r.waMessageId).filter(Boolean) };
+}
+
+async function sendFollowUp(to, body) {
+  return text(to, body || "Just checking in. Please let me know if you still need help.");
 }
 
 async function template(to, name = config.templateName) {
@@ -199,4 +250,4 @@ async function list(to, { header, body, footer, button, title, rows }) {
   }, { retryNetwork: false, kind: 'list' });
 }
 
-module.exports = { text, template, buttons, list, markRead, callApi, downloadMedia };
+module.exports = { text, template, buttons, list, markRead, callApi, downloadMedia, sendFollowUp };

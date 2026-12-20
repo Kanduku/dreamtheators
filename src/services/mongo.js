@@ -1,0 +1,97 @@
+const config = require('../config');
+
+const COLLECTIONS = new Set([
+  'messages', 'sessions', 'conversation_memory', 'rag_index',
+  'webhook_events', 'dedupe_keys', 'outbound_messages', 'followups',
+  'unanswered_questions', 'approved_knowledge', 'reply_feedback',
+  'sender_locks', 'webhook_sequences',
+]);
+let client = null;
+let database = null;
+let connectionPromise = null;
+
+function isEnabled() {
+  return Boolean(config.mongoUri);
+}
+
+async function connect() {
+  if (!isEnabled()) throw new Error('MONGODB_URI is not configured');
+  if (database) return database;
+  if (connectionPromise) return connectionPromise;
+
+  connectionPromise = (async () => {
+    const { MongoClient } = require('mongodb');
+    const nextClient = new MongoClient(config.mongoUri, {
+      maxPoolSize: 10,
+      minPoolSize: 0,
+      serverSelectionTimeoutMS: 8000,
+      connectTimeoutMS: 8000,
+    });
+    try {
+      await nextClient.connect();
+      const nextDatabase = nextClient.db(config.mongoDatabase);
+      await Promise.all([
+        nextDatabase.collection('messages').createIndex({ createdAt: -1 }),
+        nextDatabase.collection('messages').createIndex({ phone: 1, createdAt: -1 }),
+        nextDatabase.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+        nextDatabase.collection('conversation_memory').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+        nextDatabase.collection('rag_index').createIndex({ updatedAt: -1 }),
+        nextDatabase.collection('webhook_events').createIndex({ status: 1, next_run_at: 1, sequence: 1 }),
+        nextDatabase.collection('webhook_events').createIndex({ sender: 1, sequence: 1, status: 1 }),
+        nextDatabase.collection('dedupe_keys').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+        nextDatabase.collection('outbound_messages').createIndex({ wa_message_id: 1 }, { sparse: true, unique: true }),
+        nextDatabase.collection('outbound_messages').createIndex({ created_at: -1 }),
+        nextDatabase.collection('followups').createIndex({ status: 1, due_at: 1 }),
+        nextDatabase.collection('sender_locks').createIndex({ lease_until: 1 }, { expireAfterSeconds: 0 }),
+        nextDatabase.collection('unanswered_questions').createIndex({ status: 1, created_at: -1 }),
+        nextDatabase.collection('approved_knowledge').createIndex({ normalized_question: 1 }, { unique: true }),
+      ]);
+      await nextDatabase.command({ ping: 1 });
+      client = nextClient;
+      database = nextDatabase;
+      return database;
+    } catch (err) {
+      await nextClient.close().catch(() => {});
+      throw err;
+    }
+  })().catch((err) => {
+    connectionPromise = null;
+    throw err;
+  });
+
+  return connectionPromise;
+}
+
+async function collection(name) {
+  if (!COLLECTIONS.has(name)) throw new Error('Unknown MongoDB collection');
+  const connected = await connect();
+  return connected.collection(name);
+}
+
+async function transaction(callback) {
+  const connected = await connect();
+  const session = client.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await callback(connected, session);
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
+
+async function ping() {
+  const connected = await connect();
+  return connected.command({ ping: 1 });
+}
+
+async function close() {
+  if (client) await client.close();
+  client = null;
+  database = null;
+  connectionPromise = null;
+}
+
+module.exports = { isEnabled, connect, collection, transaction, ping, close };

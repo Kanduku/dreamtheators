@@ -3,6 +3,7 @@ const path = require('path');
 const config = require('../config');
 const metrics = require('./metrics');
 const db = require('./db');
+const mongo = require('./mongo');
 
 let writeQueue = Promise.resolve();
 
@@ -15,8 +16,36 @@ async function writeLocal(record) {
   );
 }
 
-/** Save a message locally, using SQLite when available and JSONL otherwise. */
+/** Persist a message in MongoDB when configured, otherwise use local storage. */
 async function saveMessage(record) {
+  if (mongo.isEnabled()) {
+    try {
+      const collection = await mongo.collection('messages');
+      const saved = {
+        ...record,
+        phone: record.phone || record.from || '',
+        createdAt: record.createdAt || new Date().toISOString(),
+        status: record.status || 'new',
+      };
+      delete saved.id;
+      await collection.updateOne({ _id: record.id }, { $set: saved }, { upsert: true });
+      metrics.inc('messages');
+      const days = Number(config.messageRetentionDays);
+      if (Number.isFinite(days) && days > 0) {
+        const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+        try {
+          await collection.deleteMany({ createdAt: { $lt: cutoff } });
+        } catch (err) {
+          console.warn('[messages] MongoDB retention cleanup failed:', err.name, err.code || '');
+        }
+      }
+      return true;
+    } catch (err) {
+      console.error('[messages] could not save to MongoDB:', err.name, err.code || '');
+      throw err;
+    }
+  }
+
   let localOk = false;
 
   if (db.getMode() === 'sqlite') {
@@ -43,7 +72,12 @@ async function saveMessage(record) {
   return localOk;
 }
 
-function listRecent(limit = 10) {
+async function listRecent(limit = 10) {
+  if (mongo.isEnabled()) {
+    const collection = await mongo.collection('messages');
+    const rows = await collection.find({}).sort({ createdAt: -1 }).limit(Math.max(1, Number(limit) || 10)).toArray();
+    return rows.map(({ _id, ...record }) => ({ ...record, id: _id, from: record.phone || record.from }));
+  }
   if (db.getMode() === 'sqlite') return db.listMessages(limit);
   // JSONL fallback
   const file = path.join(config.dataDir, 'messages.jsonl');
@@ -56,17 +90,31 @@ function listRecent(limit = 10) {
   }
 }
 
-function getById(id) {
+async function getById(id) {
+  if (mongo.isEnabled()) {
+    const record = await (await mongo.collection('messages')).findOne({ _id: id });
+    if (!record) return null;
+    const { _id, ...data } = record;
+    return { ...data, id: _id, from: data.phone || data.from };
+  }
   if (db.getMode() === 'sqlite') return db.getMessageById(id);
-  return listRecent(200).find((m) => m && m.id === id) || null;
+  return (await listRecent(200)).find((m) => m && m.id === id) || null;
 }
 
-function markHandled(id) {
+async function markHandled(id) {
+  if (mongo.isEnabled()) {
+    const result = await (await mongo.collection('messages')).updateOne({ _id: id }, { $set: { status: 'handled' } });
+    return result.modifiedCount > 0 || result.matchedCount > 0;
+  }
   if (db.getMode() === 'sqlite') return db.updateMessageStatus(id, 'handled');
   return false;
 }
 
-function deleteById(id) {
+async function deleteById(id) {
+  if (mongo.isEnabled()) {
+    const result = await (await mongo.collection('messages')).deleteOne({ _id: id });
+    return result.deletedCount > 0;
+  }
   if (db.getMode() === 'sqlite') {
     // simple delete by marking and physical removal
     const d = db.open();
@@ -77,7 +125,11 @@ function deleteById(id) {
   return false;
 }
 
-function deleteForPhone(phone) {
+async function deleteForPhone(phone) {
+  if (mongo.isEnabled()) {
+    const result = await (await mongo.collection('messages')).deleteMany({ phone });
+    return result.deletedCount || 0;
+  }
   if (db.getMode() === 'sqlite') return db.deleteMessagesForPhone(phone);
   return 0;
 }

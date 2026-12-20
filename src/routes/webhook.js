@@ -1,11 +1,12 @@
 const express = require('express');
 const config = require('../config');
 const db = require('../services/db');
-const { validateWebhookPayload } = require('../utils/validate');
+const { validateWebhookPayload, validateIncomingMessage } = require('../utils/validate');
 const { logger } = require('../utils/logger');
 const metrics = require('../services/metrics');
 const { verifySignature } = require('../utils/signature');
-const { enqueueWhatsAppMessage } = require('../services/queue');
+const queue = require('../services/queue');
+const mongo = require('../services/mongo');
 
 const router = express.Router();
 
@@ -27,23 +28,16 @@ function rateLimited(req) {
   return entry.count > RATE_MAX;
 }
 
-// De-dupe retried deliveries. Durable in sqlite; shared in Redis when available.
+// In production, dedupe keys are shared and durable in MongoDB.
 const SEEN_TTL = 5 * 60 * 1000;
 const seen = new Map();
 
 async function isDuplicate(id) {
   if (!id) return false;
   const now = Date.now();
-  // Redis/shared dedupe
-  if (config.redisUrl) {
-    try {
-      const redis = require('../services/redis');
-      const c = await redis.getClient();
-      if (c) {
-        const key = `dedupe:${id}`;
-        return Boolean(await c.get(key));
-      }
-    } catch {}
+  if (mongo.isEnabled()) {
+    const record = await (await mongo.collection('dedupe_keys')).findOne({ _id: id, expiresAt: { $gt: new Date(now) } });
+    return Boolean(record);
   }
   if (db.getMode() === 'sqlite') {
     return Boolean(db.kvGet('dedupe', id));
@@ -58,15 +52,13 @@ async function isDuplicate(id) {
 async function rememberMessage(id) {
   if (!id) return;
   const now = Date.now();
-  if (config.redisUrl) {
-    try {
-      const redis = require('../services/redis');
-      const c = await redis.getClient();
-      if (c) {
-        await c.set(`dedupe:${id}`, '1', 'PX', SEEN_TTL);
-        return;
-      }
-    } catch {}
+  if (mongo.isEnabled()) {
+    await (await mongo.collection('dedupe_keys')).updateOne(
+      { _id: id },
+      { $set: { created_at: new Date(now), expiresAt: new Date(now + SEEN_TTL) } },
+      { upsert: true },
+    );
+    return;
   }
   if (db.getMode() === 'sqlite') {
     db.kvSet('dedupe', id, { at: now }, SEEN_TTL);
@@ -108,7 +100,18 @@ router.post('/', async (req, res) => {
         const value = change.value || {};
         for (const status of value.statuses || []) {
           if (status.id) {
-            try { db.updateOutboundStatus(status.id, status.status, status); } catch {}
+            try {
+              if (mongo.isEnabled()) {
+                await (await mongo.collection('outbound_messages')).updateOne(
+                  { wa_message_id: status.id },
+                  { $set: { wa_message_id: status.id, status: status.status, recipient: status.recipient_id || '', status_payload: status, updated_at: new Date() }, $setOnInsert: { created_at: new Date(), kind: 'unknown' } },
+                  { upsert: true },
+                );
+              } else db.updateOutboundStatus(status.id, status.status, status);
+            } catch (err) {
+              logger.error({ id: status.id, status: status.status, err: err.name, code: err.code }, 'webhook.outbound_status_persist_failed');
+              return res.status(503).json({ error: 'status_persist_failed' });
+            }
           }
           if (status.status === 'failed' || status.status === 'warning') {
             metrics.inc('deliveryFailures');
@@ -119,8 +122,13 @@ router.post('/', async (req, res) => {
         }
 
         for (const msg of value.messages || []) {
+          const messageCheck = validateIncomingMessage(msg);
+          if (!messageCheck.ok) {
+            logger.warn({ id: msg?.id, errors: messageCheck.errors }, 'webhook.invalid_message');
+            return res.sendStatus(400);
+          }
           if (await isDuplicate(msg.id)) continue;
-          const enqueued = await enqueueWhatsAppMessage(msg);
+          const enqueued = await queue.enqueueWhatsAppMessage(msg);
           if (!enqueued) {
             // Last resort: do not ACK as safely queued.
             logger.error({ id: msg.id }, 'webhook.enqueue_failed');
@@ -133,7 +141,7 @@ router.post('/', async (req, res) => {
     }
     return res.sendStatus(200);
   } catch (err) {
-    logger.error({ err: err.message }, 'webhook.enqueue_error');
+    logger.error({ err: err.name, code: err.code }, 'webhook.enqueue_error');
     // Do not ACK if we couldn't safely queue.
     return res.status(503).json({ error: 'queue_unavailable' });
   }

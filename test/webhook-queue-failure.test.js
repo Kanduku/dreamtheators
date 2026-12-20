@@ -35,3 +35,27 @@ test('failed queue enqueue is not marked as a duplicate', async () => {
     queue.enqueueWhatsAppMessage = originalEnqueue;
   }
 });
+
+test('webhook ACK follows enqueue and subsequent delivery is deduplicated', async () => {
+  let enqueues = 0;
+  queue.enqueueWhatsAppMessage = async () => { enqueues += 1; return true; };
+  const server = createApp().listen(0);
+  await once(server, 'listening');
+  const base = `http://localhost:${server.address().port}`;
+  const payload = {
+    object: 'whatsapp_business_account',
+    entry: [{ changes: [{ value: { messages: [{ from: '911234567890', id: 'wamid.queue-ok-test', type: 'text', text: { body: 'hello' } }] } }] }],
+  };
+  const body = JSON.stringify(payload);
+  const headers = { 'Content-Type': 'application/json', 'x-hub-signature-256': sign(body) };
+  try {
+    const first = await fetch(`${base}/webhook`, { method: 'POST', headers, body });
+    const duplicate = await fetch(`${base}/webhook`, { method: 'POST', headers, body });
+    assert.equal(first.status, 200);
+    assert.equal(duplicate.status, 200);
+    assert.equal(enqueues, 1);
+  } finally {
+    await new Promise((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    queue.enqueueWhatsAppMessage = originalEnqueue;
+  }
+});

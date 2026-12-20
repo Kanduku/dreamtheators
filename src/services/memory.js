@@ -2,10 +2,11 @@ const fs = require('fs');
 const path = require('path');
 const config = require('../config');
 const db = require('./db');
+const mongo = require('./mongo');
 
 const TTL = 7 * 24 * 60 * 60 * 1000;
 const MAX_SUMMARY_CHARS = 1000;
-const NS = 'memory';
+const NS = 'conversation_memory';
 
 let loadedFor = null;
 let entries = new Map();
@@ -17,6 +18,7 @@ function load() {
   if (loadedFor === config.dataDir) return;
   loadedFor = config.dataDir;
   entries = new Map();
+  if (mongo.isEnabled()) return;
   if (db.getMode() === 'sqlite') {
     for (const [phone, entry] of db.kvEntries(NS)) {
       if (entry && Date.now() - (entry.ts || 0) <= TTL) entries.set(phone, entry);
@@ -61,6 +63,20 @@ function persist() {
 }
 
 async function get(phone) {
+  if (mongo.isEnabled()) {
+    const collection = await mongo.collection('conversation_memory');
+    const now = Date.now();
+    const entry = await collection.findOne({ _id: phone, expiresAt: { $gt: new Date(now) } });
+    if (!entry) {
+      await collection.deleteOne({ _id: phone });
+      return '';
+    }
+    await collection.updateOne(
+      { _id: phone },
+      { $set: { ts: now, expiresAt: new Date(now + TTL) } },
+    );
+    return String(entry.summary || '');
+  }
   load();
   prune();
   const entry = entries.get(phone);
@@ -72,17 +88,29 @@ async function get(phone) {
 }
 
 async function set(phone, summary) {
-  load();
   const entry = {
     summary: String(summary || '').replace(/\s+/g, ' ').trim().slice(0, MAX_SUMMARY_CHARS),
     ts: Date.now(),
   };
+  if (mongo.isEnabled()) {
+    await (await mongo.collection('conversation_memory')).updateOne(
+      { _id: phone },
+      { $set: { ...entry, expiresAt: new Date(entry.ts + TTL) } },
+      { upsert: true },
+    );
+    return;
+  }
+  load();
   entries.set(phone, entry);
   if (db.getMode() === 'sqlite') db.kvSet(NS, phone, entry, TTL);
   else await persist();
 }
 
 async function remove(phone) {
+  if (mongo.isEnabled()) {
+    const result = await (await mongo.collection('conversation_memory')).deleteOne({ _id: phone });
+    return result.deletedCount > 0;
+  }
   load();
   const removed = entries.delete(phone);
   if (db.getMode() === 'sqlite') db.kvDelete(NS, phone);

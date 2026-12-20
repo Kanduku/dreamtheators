@@ -23,6 +23,10 @@ function envSchema() {
     OWNER_PHONE: z.string().optional(),
     DATA_DIR: z.string().optional(),
     GEMINI_API_KEY: z.string().optional(),
+    GEMINI_MODEL: z.string().optional(),
+    AI_ENABLED: z.string().optional(),
+    AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).optional(),
+    MONGODB_URI: z.string().optional(),
   });
 }
 
@@ -33,11 +37,16 @@ function validateEnv(raw) {
     if (!r.success) {
       return { ok: false, errors: r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`), data: raw };
     }
-    return { ok: true, errors: [], data: r.data };
+    const errors = [];
+    if (raw.MONGODB_URI && !/^mongodb(?:\+srv)?:\/\//i.test(String(raw.MONGODB_URI))) errors.push('MONGODB_URI must use the mongodb:// or mongodb+srv:// scheme');
+    return { ok: errors.length === 0, errors, data: r.data };
   }
   // fallback minimal checks
   const errors = [];
   if (raw.PORT && (!Number.isFinite(Number(raw.PORT)) || Number(raw.PORT) < 1)) errors.push('PORT must be a valid port');
+  if (raw.MONGODB_URI && !/^mongodb(?:\+srv)?:\/\//i.test(String(raw.MONGODB_URI))) {
+    errors.push('MONGODB_URI must use the mongodb:// or mongodb+srv:// scheme');
+  }
   return { ok: errors.length === 0, errors, data: raw };
 }
 

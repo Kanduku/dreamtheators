@@ -23,6 +23,6 @@ Env:
 - queue depth / drain lag (logs/metrics)
 - event processing latency and error rate
 - Gemini/WhatsApp call counts and timeouts
-- CPU/memory and Redis/DB health
+- CPU/memory and MongoDB health
 
 Start small (1-5 rps), then ramp up gradually.

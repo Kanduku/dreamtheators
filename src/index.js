@@ -1,5 +1,6 @@
 const config = require('./config');
 const db = require('./services/db');
+const mongo = require('./services/mongo');
 const { logger } = require('./utils/logger');
 
 // Optional Sentry (alerts + diagnostics). No-op if not installed/configured.
@@ -22,41 +23,85 @@ const { createApp } = require('./app');
 const { getProfileIssues } = require('./data/content');
 const followup = require('./services/followup');
 const queue = require('./services/queue');
+let httpServer = null;
+let shuttingDown = false;
 
-if (config.missing.length) {
-  const message = `Missing env vars: ${config.missing.join(', ')}`;
-  if (config.strict) {
-    logger.error({ missing: config.missing }, 'config.missing_refusing_start');
-    process.exit(1);
+async function start() {
+  if (config.missing.length) {
+    if (config.strict) {
+      logger.error({ missing: config.missing }, 'config.missing_refusing_start');
+      process.exitCode = 1;
+      return;
+    }
+    logger.warn({ missing: config.missing }, 'config.missing');
   }
-  logger.warn({ missing: config.missing }, 'config.missing');
-}
 
-if (config.envErrors && config.envErrors.length) {
-  logger.warn({ errors: config.envErrors }, 'config.env_validation_warnings');
-}
-
-const profileIssues = getProfileIssues();
-if (profileIssues.length) {
-  logger.warn({ issues: profileIssues }, 'content.personalization_needed');
-}
-
-const mode = db.getMode();
-logger.info({ storage: mode, dataDir: config.dataDir }, 'storage.mode');
-if (mode === 'sqlite') {
-  followup.restore();
-  // Follow-up worker/queue is initialized lazily when Redis is configured.
-  queue.start();
-} else {
-  queue.start();
-  if (config.isProduction) {
-    logger.warn('storage.sqlite_unavailable_using_jsonl_fallback');
+  if (config.envErrors && config.envErrors.length) {
+    logger.warn({ errors: config.envErrors }, 'config.env_validation_warnings');
   }
+
+  if (mongo.isEnabled()) {
+    try {
+      await mongo.connect();
+      logger.info({ database: config.mongoDatabase }, 'mongodb.connected');
+    } catch (err) {
+      logger.error({ name: err.name, code: err.code }, 'mongodb.connection_failed');
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const profileIssues = getProfileIssues();
+  if (profileIssues.length) {
+    logger.warn({ issues: profileIssues }, 'content.personalization_needed');
+  }
+
+  const mode = db.getMode();
+  logger.info({
+    storage: mode,
+    messageStorage: mongo.isEnabled() ? 'mongodb' : mode,
+    sessionStorage: mongo.isEnabled() ? 'mongodb' : mode,
+    ragCache: mongo.isEnabled() ? 'mongodb' : config.dataDir,
+    dataDir: config.dataDir,
+  }, 'storage.mode');
+  logger.info({ model: config.geminiModel, aiEnabled: config.aiEnabled }, 'ai.configuration');
+  if (!mongo.isEnabled() && config.isProduction) {
+    logger.error('mongodb.required_for_production');
+    process.exitCode = 1;
+    return;
+  }
+  if (mode === 'sqlite') followup.restore();
+  queue.start();
+  followup.start();
+
+  httpServer = createApp().listen(config.port, () => logger.info({ port: config.port }, 'server.listening'));
+  httpServer.on('error', (err) => {
+    logger.error({ err: err.name, code: err.code }, 'server.listen_failed');
+    process.exitCode = 1;
+  });
 }
 
-const server = createApp().listen(config.port, () => logger.info({ port: config.port }, 'server.listening'));
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal }, 'server.shutdown_started');
+  const closeHttp = httpServer
+    ? new Promise((resolve) => httpServer.close((err) => {
+      if (err) logger.error({ err: err.name, code: err.code }, 'server.http_close_failed');
+      resolve();
+    }))
+    : Promise.resolve();
+  await Promise.all([queue.stop(), followup.stop(), closeHttp]);
+  await mongo.close();
+  db.close();
+  logger.info('server.shutdown_complete');
+}
 
+process.once('SIGTERM', () => { void shutdown('SIGTERM').catch((err) => logger.error({ err: err.name }, 'server.shutdown_failed')); });
+process.once('SIGINT', () => { void shutdown('SIGINT').catch((err) => logger.error({ err: err.name }, 'server.shutdown_failed')); });
 process.on('unhandledRejection', (err) => logger.error({ err: err?.message || String(err) }, 'process.unhandled_rejection'));
 process.on('uncaughtException', (err) => {
   logger.error({ err: err?.message || String(err) }, 'process.uncaught_exception');
 });
+
+void start();

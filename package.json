@@ -9,7 +9,8 @@
     "test": "node --test test/*.test.js",
     "check": "node scripts/lint.js && node --test test/*.test.js && node scripts/check-secrets.js",
     "lint": "node scripts/lint.js",
-    "send-template": "node scripts/send-template.js"
+    "send-template": "node scripts/send-template.js",
+    "check:mongodb": "node scripts/check-mongodb.js"
   },
   "engines": {
     "node": ">=18"
@@ -17,11 +18,10 @@
   "license": "UNLICENSED",
   "dependencies": {
     "@sentry/node": "^8.40.0",
-    "bullmq": "^5.34.0",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "helmet": "^8.0.0",
-    "ioredis": "^5.4.1",
+    "mongodb": "^6.20.0",
     "pino": "^9.5.0",
     "pino-http": "^10.3.0",
     "zod": "^3.23.8"

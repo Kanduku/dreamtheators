@@ -1,6 +1,6 @@
 # Prompt evaluation (Promptfoo)
 
-This project includes `promptfooconfig.yaml` to test Gemini prompt quality against real sample cases.
+This project includes `promptfooconfig.yaml` to evaluate the production-aligned Gemini prompt behavior against sample cases. Promptfoo evaluates quality; it does not configure or control the live bot.
 
 ## What it checks
 - Professional/warm tone
@@ -18,6 +18,6 @@ This project includes `promptfooconfig.yaml` to test Gemini prompt quality again
    - `npx promptfoo view`
 
 ## Before changing models
-- Set `GEMINI_MODEL` deliberately to a stable model available to your account.
+- The default model is `gemini-3.5-flash`; `GEMINI_MODEL` can override it for both the live bot and this evaluation.
 - Compare outputs on the same test set (accuracy, clarity, tone, handoff, latency/cost).
-- Keep temperature low for factual consistency (`AI_TEMPERATURE=0.2` is the default).
+- The live prompt temperature is fixed at `0.2` for factual consistency.

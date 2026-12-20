@@ -8,17 +8,17 @@
   "ownerAbout": "Hi, I'm Your Name. I build things, learn fast, and love working on interesting ideas. Use this bot to know more or to reach me directly.",
   "availability": "Usually replies within a few hours.",
   "contact": {
-    "email": "your@email.com",
-    "phone": "+91 XXXXXXXXXX",
-    "website": "https://your-website.com"
+    "email": "nagendrakandukuru96@gmail.com",
+    "phone": "+91 9391999571",
+    "website": "https://nagendra-hi4y.onrender.com/"
   },
   "socials": [
-    { "label": "GitHub", "value": "https://github.com/yourname" },
-    { "label": "LinkedIn", "value": "https://linkedin.com/in/yourname" },
-    { "label": "Instagram", "value": "https://instagram.com/yourname" }
+    { "label": "GitHub", "value": "https://github.com/kanduku" },
+    { "label": "LinkedIn", "value": "https://linkedin.com/in/nagendra-kandukuru/" },
+    { "label": "Instagram", "value": "https://instagram.com/nagendra_kandukuru" }
   ],
   "projects": [
-    { "name": "Project One", "desc": "Short description of what it does.", "link": "https://example.com" },
-    { "name": "Project Two", "desc": "Short description of what it does.", "link": "https://example.com" }
+    { "name": "Project One", "desc": "Short description of what it does.", "link": "https://kmctechsolutions.in/" }
+
   ]
 }

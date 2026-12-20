@@ -36,7 +36,7 @@ const PROFILE = {
   location: pick(CFG.ownerCity, 'India'),
   availability: pick(CFG.availability, 'Usually replies within a few hours.'),
   contact: {
-    email: pick(CFG.contact?.email, 'your@email.com'),
+    email: pick(CFG.contact?.email, 'nagendrakandukuru96@gmail.com'),
     phone: pick(CFG.contact?.phone, '+91 9391999571'),
     website: pick(CFG.contact?.website, 'https://nagendra-hi4y.onrender.com/'),
   },

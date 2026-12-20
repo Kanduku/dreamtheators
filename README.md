@@ -7,7 +7,7 @@ Node.js + Express WhatsApp Cloud API chatbot for a personal WhatsApp number. Whe
 - share your **Contact** details and socials
 - collect a **"Leave a message"** note (name + contact + message) and notify you on WhatsApp
 
-Profile details are loaded from `bot.config.json`; approved FAQ answers are in `src/data/faq.js`.
+Profile details are loaded from `bot.config.json`; approved FAQ answers are in `src/data/faq.js`. Additional approved reference material can be added as Markdown or text files in `knowledge/`.
 
 ```
 src/
@@ -54,9 +54,18 @@ Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 
 Required for WhatsApp: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`.
 Required for AI-generated replies: `GEMINI_API_KEY`.
+Required in production: `MONGODB_URI` (the MongoDB Atlas connection URI). The app creates/uses the fixed `dream_theaters_bot` database and its `webhook_events`, `dedupe_keys`, `messages`, `sessions`, `conversation_memory`, `rag_index`, `outbound_messages`, `followups`, `unanswered_questions`, `reply_feedback`, and `approved_knowledge` collections. Configure the URI in Render's environment settings; do not commit credentials.
 The app's supported `.env` settings are listed in `.env.example`. Render's `PORT` and `NODE_ENV` are platform/runtime settings; configure secrets in the Render dashboard, not in the committed repository.
 
-In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start if any required WhatsApp variable is missing.
+Render should keep these existing variables:
+
+- Secrets: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`, `GEMINI_API_KEY`, `MONGODB_URI`
+- Non-secret settings: `GRAPH_VERSION=v25.0`, `GEMINI_MODEL=gemini-3.5-flash`, `AI_ENABLED=true`, `AI_TIMEOUT_MS=15000`
+- Optional: `OWNER_PHONE`
+
+`PORT` and `NODE_ENV` are managed by Render. `DATA_DIR` is only for local fallback storage. Do not configure Redis, BullMQ, or separate MongoDB username/password variables.
+
+In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start if any required WhatsApp variable or `MONGODB_URI` is missing, and verifies MongoDB connectivity and indexes before accepting requests.
 
 ## 4. Connect the webhook
 
@@ -73,15 +82,19 @@ Edit `bot.config.json` and replace the placeholders with your real info:
 - `contact` (email / phone / website)
 - `socials` and `projects`
 
-This is the profile configuration file; `.env` is reserved for the nine settings listed in `.env.example`. The server logs a warning on startup if profile placeholders are still present.
+This is the profile configuration file; `.env` is reserved for the settings listed in `.env.example`. The server logs a warning on startup if profile placeholders are still present.
 
 ## Conversational replies (Gemini, professional)
 
 The bot replies in a **warm, clear, professional voice**. Greetings and simple profile/contact questions get direct replies; open-ended questions are answered conversationally by **Google Gemini**.
 
 What it does:
-- Uses the stable `gemini-3.8-flash` model consistently (no environment-based model selection or multi-model fanout).
-- Uses general knowledge for general questions; owner-specific answers are grounded in approved facts from `bot.config.json` and `src/data/faq.js`.
+- Uses Google Gemini only. The default live model is `gemini-3.5-flash`; `GEMINI_MODEL` may override it. The Gemini endpoint stays fixed in code.
+- Uses Gemini embeddings (`gemini-embedding-001`) for semantic search across profile details, FAQs, and `knowledge/` documents. Content is chunked, indexed, ranked by cosine similarity, and only relevant chunks are added to the answer prompt. A lexical fallback is used if embedding search is unavailable.
+- Answers general questions from model knowledge; owner-specific answers must be supported by retrieved documents. The bot does not search the live internet.
+- Runs local NLP normalization/tokenization and heuristic NLU for intent, confidence, sentiment, urgency, and common entities. High-confidence action intents guide routing; intent and sentiment hints guide the reply tone. Entity values remain local and are not logged or sent as separate NLU metadata.
+- Uses Gemini as the NLG layer to write a concise, structured answer, then validates the output is English before sending.
+- Embeddings are cached as `DATA_DIR/rag-index.json`; a source fingerprint causes the index to rebuild when profile, FAQ, or knowledge files change.
 - Structured model output (JSON with `reply` + internal flags) validated in code; actions (message save, confirmations, notifications) remain code-controlled.
 - English-only replies are enforced across text and interactive WhatsApp messages. If a message contains detected non-English text, the bot attempts to rewrite it in English; if that fails, it sends a fixed English fallback.
 - Keeps short conversation memory (14 messages, 1 hour) + a compact per-user summary stored durably.
@@ -91,9 +104,13 @@ What it does:
 - Group-safe (mention-only by default).
 - Privacy controls: `privacy` notice and `delete my data`.
 
-Set only `GEMINI_API_KEY` for AI replies. The model, temperature, language policy, and timeouts are fixed in the application configuration.
+Set `GEMINI_API_KEY` for AI replies and `MONGODB_URI` for persistence. `GEMINI_MODEL` defaults to `gemini-3.5-flash`; `AI_ENABLED` and `AI_TIMEOUT_MS` are optional existing settings. Only the Mongo URI is needed; do not configure separate username/password variables.
 
-Personalize identity/approved facts in `bot.config.json` and extend `src/data/faq.js` for services/pricing/policies. If the answer is not in approved info, the bot should say so and offer to pass the question to the owner.
+Run `npm run check:mongodb` locally to verify Atlas connectivity and permissions. This command reports the database name but never prints the connection URI.
+
+MongoDB stores webhook events and dedupe keys, message submissions, active sessions, compact conversation memory, RAG embeddings, outbound message statuses, scheduled follow-ups, unanswered questions, and owner-approved knowledge. Production uses a MongoDB queue with retry/backoff, dead-letter state, and sender ordering. Existing local message records are not automatically uploaded.
+
+Personalize identity/approved facts in `bot.config.json`, extend `src/data/faq.js` for services/pricing/policies, or add focused `.md` / `.txt` documents under `knowledge/`. If an owner-specific answer is not in retrieved information, the bot should say so and offer to pass the question to the owner. Never add secrets or private customer information to the knowledge base.
 
 Prompt evaluation: see `docs/prompt-eval.md` and `promptfooconfig.yaml` (Promptfoo).
 ## How messages are stored
@@ -101,10 +118,10 @@ Prompt evaluation: see `docs/prompt-eval.md` and `promptfooconfig.yaml` (Promptf
 When someone uses **Leave a message**, the bot:
 
 - collects name, optional contact (email/phone, or `skip`), and the message
-- saves the submission under `DATA_DIR`
+- saves the submission in MongoDB in production (or local storage during development)
 - sends you a WhatsApp alert (if `OWNER_PHONE` is set and different from the sender)
 
-On Render's free tier the local disk is wiped on redeploy. Use a persistent disk/production storage plan if submissions must survive redeploys.
+Render's local disk can be wiped on redeploy; production records and queue state are stored in MongoDB.
 
 ## Owner commands
 
@@ -112,6 +129,8 @@ From the configured `OWNER_PHONE`, send these WhatsApp messages:
 
 - `/stats` — show counters
 - `/last` — show the last 5 saved messages
+- `/unanswered` — review unclear/unanswered questions
+- `/approve <ID> | <English answer>` — approve a grounded answer (never auto-published)
 - `/help` — list owner commands
 
 ## Health & ops
@@ -120,7 +139,7 @@ From the configured `OWNER_PHONE`, send these WhatsApp messages:
 
 The bot includes: per-sender rate limiting (no silent drops), webhook signature verification, duplicate-message dedupe, structured logs (no message bodies/PII beyond masked phones), and counters (`messagesIn`, `messagesHandled`, `messages`, `messageFlowCompleted`, `messageFlowAbandoned`, `rateLimited`, `deliveryFailures`, `apiFailures`, `aiReplies`, `aiFailures`).
 
-Reliability rules: if an interactive menu/button send fails, the bot automatically falls back to a plain-text reply instead of going silent. If an unexpected error occurs while handling a message, the bot still sends a generic recovery reply.
+Reliability rules: webhook ACKs happen only after durable enqueue; failures return `503` so Meta can retry. Gemini failures are logged with safe status/code details and use an English fallback. WhatsApp send/read failures log status and reason. Processing failures are retried with exponential backoff; repeated failures become dead-letter events.
 
 ## Test the hello_world template
 
@@ -140,9 +159,9 @@ npm run send-template
 ## Durable storage & reliability
 
 - **Safe ACK:** incoming webhooks are signature/payload-validated, deduped, and enqueued/persisted before returning `200`. If enqueue/persist fails, the webhook returns `503` so Meta can retry (no silent loss on restart).
-- **Durable queue + retries + DLQ:** inbound messages are processed with retries/backoff using SQLite when available or a JSONL queue fallback, with dead-letter handling after repeated failures. This local queue is intended for a single instance.
-- **Local state:** dedupe, rate limits, sessions, and delayed follow-ups use local storage and are not shared across instances.
-- **Conversation order:** messages are partitioned by sender/conversation so one person's messages are handled in sequence using the local key queue.
-- **Concurrency controls:** Gemini, WhatsApp, and queue concurrency use fixed application defaults.
+- **Durable queue + retries + dead-letter:** MongoDB stores pending/processing/done/dead events, attempts, scheduling, and errors.
+- **Shared state:** dedupe, sessions, outbound status, and follow-ups use MongoDB in production.
+- **Conversation order:** MongoDB sender leases and sequence numbers serialize messages from the same sender.
+- **Concurrency controls:** bounded Gemini and WhatsApp concurrency plus a bounded MongoDB queue worker.
 - **Cost/latency control:** approved simple FAQs are answered directly in code; Gemini is used for open-ended messages.
 - **Load testing:** see `loadtest/README.md` (`k6`/Artillery). Mock Gemini and WhatsApp during load tests; Promptfoo is for reply quality only.

@@ -1,130 +1,152 @@
-/**
- * Follow-up scheduler.
- * - Redis/BullMQ: optional delayed-job path when enabled by the deployment.
- * - SQLite/JSON fallback: in-memory timers restored from durable store.
- */
 const config = require('../config');
 const db = require('./db');
+const mongo = require('./mongo');
 const wa = require('./whatsapp');
 const metrics = require('./metrics');
 const { logger } = require('../utils/logger');
 
-const timers = new Map(); // phone -> Timeout (fallback mode)
-let queue = null;
-let worker = null;
-
-function canUseBull() { return Boolean(config.redisUrl); }
-
-async function getQueue() {
-  if (!canUseBull()) return null;
-  if (queue) return queue;
-  try {
-    const { Queue, Worker } = require('bullmq');
-    const IORedis = require('ioredis');
-    const connection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false });
-    queue = new Queue('wa-followups', { connection });
-    // Worker processes delayed follow-ups (runs in every instance; BullMQ distributes jobs).
-    worker = new Worker('wa-followups', async (job) => {
-      const { phone, text } = job.data || {};
-      if (!phone) return;
-      const r = await wa.sendFollowUp(phone, text || undefined);
-      if (r.ok) { metrics.inc('followupsSent'); logger.info({ to: 'redacted' }, 'followup.sent'); }
-      else { metrics.inc('followupsFailed'); throw new Error('followup_send_failed'); }
-    }, { connection, concurrency: 2 });
-    worker.on('failed', (job, err) => logger.warn({ jobId: job?.id, err: err?.message }, 'followup.job_failed'));
-    return queue;
-  } catch (err) {
-    logger.warn({ err: err.message }, 'followup.bullmq_unavailable');
-    return null;
-  }
-}
+const timers = new Map();
+let scheduler = null;
+let running = false;
+const MAX_ATTEMPTS = 5;
 
 function fallbackStore(phone, payload) {
-  if (db.getMode() === 'sqlite') db.kvSet('followups', phone, payload, config.followupDelayMs + 60000);
+  if (db.getMode() === 'sqlite') db.kvSet('followups', phone, payload, config.followupDelayMs + 24 * 60 * 60 * 1000);
 }
 function fallbackDelete(phone) {
   if (db.getMode() === 'sqlite') db.kvDelete('followups', phone);
 }
 
+async function deliver(phone, text) {
+  const result = await wa.sendFollowUp(phone, text || undefined);
+  if (!result.ok) throw Object.assign(new Error('WhatsApp follow-up delivery failed'), { code: result.status || result.error || 'send_failed' });
+  metrics.inc('followupsSent');
+  logger.info({ to: 'redacted' }, 'followup.sent');
+}
+
 async function schedule(phone, text) {
   if (!config.followupEnabled || !phone) return;
-  if (canUseBull()) {
-    const q = await getQueue();
-    if (q) {
-      const jobId = `followup:${phone}`;
-      try { await q.remove(jobId); } catch {}
-      await q.add('followup', { phone, text: text || null }, {
-        jobId,
-        delay: config.followupDelayMs,
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 30000 },
-        removeOnComplete: 100,
-        removeOnFail: 100,
-      });
-      return;
-    }
+  const dueAt = new Date(Date.now() + config.followupDelayMs);
+  if (mongo.isEnabled()) {
+    await (await mongo.collection('followups')).updateOne(
+      { _id: phone },
+      { $set: { phone, text: text || null, due_at: dueAt, status: 'pending', attempts: 0, updated_at: new Date() }, $setOnInsert: { created_at: new Date() } },
+      { upsert: true },
+    );
+    return;
   }
-  // fallback
+
   const existing = timers.get(phone);
   if (existing) clearTimeout(existing);
-  const payload = { phone, text: text || null, dueAt: Date.now() + config.followupDelayMs };
-  fallbackStore(phone, payload);
-  const t = setTimeout(async () => {
+  fallbackStore(phone, { phone, text: text || null, dueAt: dueAt.getTime() });
+  const timer = setTimeout(async () => {
     timers.delete(phone);
     fallbackDelete(phone);
-    try {
-      const r = await wa.sendFollowUp(phone, text);
-      if (r.ok) { metrics.inc('followupsSent'); logger.info('followup.sent'); }
-      else { metrics.inc('followupsFailed'); }
-    } catch (err) {
+    try { await deliver(phone, text); }
+    catch (err) {
       metrics.inc('followupsFailed');
-      logger.warn({ err: err.message }, 'followup.failed');
+      logger.warn({ err: err.name, code: err.code }, 'followup.failed');
     }
   }, config.followupDelayMs);
-  if (typeof t.unref === 'function') t.unref();
-  timers.set(phone, t);
+  if (typeof timer.unref === 'function') timer.unref();
+  timers.set(phone, timer);
 }
 
 async function cancel(phone) {
-  if (canUseBull()) {
-    const q = await getQueue();
-    if (q) { try { await q.remove(`followup:${phone}`); } catch {} }
-  }
-  const t = timers.get(phone);
-  if (t) clearTimeout(t);
+  if (mongo.isEnabled()) await (await mongo.collection('followups')).deleteOne({ _id: phone });
+  const timer = timers.get(phone);
+  if (timer) clearTimeout(timer);
   timers.delete(phone);
   fallbackDelete(phone);
 }
 
+async function drainMongo() {
+  if (running) return;
+  running = true;
+  try {
+    const collection = await mongo.collection('followups');
+    const due = await collection.find({ status: 'pending', due_at: { $lte: new Date() } }).sort({ due_at: 1 }).limit(10).toArray();
+    for (const item of due) {
+      const claim = await collection.updateOne(
+        { _id: item._id, status: 'pending', due_at: { $lte: new Date() } },
+        { $set: { status: 'processing', processing_at: new Date(), updated_at: new Date() } },
+      );
+      if (!claim.modifiedCount) continue;
+      try {
+        await deliver(item.phone, item.text);
+        await collection.deleteOne({ _id: item._id, status: 'processing' });
+      } catch (err) {
+        const attempts = Number(item.attempts || 0) + 1;
+        const dead = attempts >= MAX_ATTEMPTS;
+        await collection.updateOne(
+          { _id: item._id, status: 'processing' },
+          {
+            $set: {
+              status: dead ? 'dead' : 'pending',
+              attempts,
+              due_at: new Date(Date.now() + Math.min(300000, 30000 * (2 ** attempts))),
+              last_error: `${err.name || 'Error'}${err.code ? ` (${err.code})` : ''}`.slice(0, 300),
+              updated_at: new Date(),
+            },
+            $unset: { processing_at: '' },
+          },
+        );
+        metrics.inc('followupsFailed');
+        logger.warn({ id: item._id, attempts, dead, err: err.name, code: err.code }, 'followup.failed');
+      }
+    }
+    await collection.updateMany(
+      { status: 'processing', processing_at: { $lte: new Date(Date.now() - 120000) } },
+      { $set: { status: 'pending', due_at: new Date(), updated_at: new Date() }, $unset: { processing_at: '' } },
+    );
+  } finally {
+    running = false;
+  }
+}
+
+function start() {
+  if (scheduler) return;
+  scheduler = setInterval(() => {
+    if (mongo.isEnabled()) void drainMongo().catch((err) => logger.error({ err: err.name, code: err.code }, 'followup.scheduler_failed'));
+  }, 1000);
+  if (typeof scheduler.unref === 'function') scheduler.unref();
+  if (mongo.isEnabled()) void drainMongo().catch((err) => logger.error({ err: err.name, code: err.code }, 'followup.scheduler_failed'));
+  logger.info({ mode: mongo.isEnabled() ? 'mongodb' : 'local' }, 'followup.scheduler_started');
+}
+
 function restore() {
-  if (canUseBull() || db.getMode() !== 'sqlite') return;
+  if (mongo.isEnabled()) { start(); return; }
+  if (db.getMode() !== 'sqlite') return;
   const rows = db.kvEntries('followups');
   const now = Date.now();
   for (const [phone, value] of rows) {
     const dueAt = Number(value?.dueAt || 0);
     const delay = Math.max(0, dueAt - now);
-    const text = value?.text || null;
-    const t = setTimeout(async () => {
+    const timer = setTimeout(async () => {
       timers.delete(phone);
       fallbackDelete(phone);
-      try { const r = await wa.sendFollowUp(phone, text); if (r.ok) metrics.inc('followupsSent'); } catch { metrics.inc('followupsFailed'); }
+      try { await deliver(phone, value?.text); }
+      catch (err) {
+        metrics.inc('followupsFailed');
+        logger.warn({ err: err.name, code: err.code }, 'followup.failed');
+      }
     }, delay);
-    if (typeof t.unref === 'function') t.unref();
-    timers.set(phone, t);
+    if (typeof timer.unref === 'function') timer.unref();
+    timers.set(phone, timer);
   }
   if (rows.length) logger.info({ count: rows.length }, 'followup.restored');
 }
 
 function clearAll() {
-  for (const t of timers.values()) clearTimeout(t);
+  for (const timer of timers.values()) clearTimeout(timer);
   timers.clear();
 }
 
 async function stop() {
+  if (scheduler) clearInterval(scheduler);
+  scheduler = null;
   clearAll();
-  try { if (worker) await worker.close(); } catch {}
-  try { if (queue) await queue.close(); } catch {}
-  worker = null; queue = null;
+  while (running) await new Promise((resolve) => setTimeout(resolve, 25));
 }
 
-module.exports = { schedule, cancel, restore, clearAll, getQueue, stop, _test: { timers } };
+module.exports = { schedule, cancel, restore, start, clearAll, stop, _test: { timers, drainMongo } };
