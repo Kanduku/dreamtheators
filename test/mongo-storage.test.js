@@ -61,6 +61,22 @@ class FakeCollection {
   }
 }
 
+test('Mongo startup diagnostics show server-selection causes without exposing URI credentials', () => {
+  const cause = new Error('getaddrinfo ENOTFOUND atlas.example');
+  cause.code = 'ENOTFOUND';
+  const error = new Error('Server selection failed for mongodb+srv://db-user:secret@atlas.example/?retryWrites=true');
+  error.name = 'MongoServerSelectionError';
+  error.reason = {
+    servers: new Map([['atlas.example:27017', { type: 'Unknown', error: cause }]]),
+  };
+
+  const details = mongo.connectionErrorDetails(error);
+  assert.equal(details.name, 'MongoServerSelectionError');
+  assert.match(details.message, /redacted MongoDB URI/);
+  assert.equal(details.servers[0].error.code, 'ENOTFOUND');
+  assert.doesNotMatch(JSON.stringify(details), /db-user|secret/);
+});
+
 test('Mongo-backed message, session, memory, and RAG stores use collections without network access', async () => {
   const originalUri = config.mongoUri;
   const originalApiKey = config.geminiApiKey;

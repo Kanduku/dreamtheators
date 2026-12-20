@@ -45,7 +45,7 @@ async function start() {
       await mongo.connect();
       logger.info({ database: config.mongoDatabase }, 'mongodb.connected');
     } catch (err) {
-      logger.error({ name: err.name, code: err.code }, 'mongodb.connection_failed');
+      logger.error(mongo.connectionErrorDetails(err), 'mongodb.connection_failed');
       process.exitCode = 1;
       return;
     }

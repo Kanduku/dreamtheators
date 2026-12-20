@@ -14,6 +14,37 @@ function isEnabled() {
   return Boolean(config.mongoUri);
 }
 
+function connectionErrorDetails(err) {
+  const redactUri = (message) => String(message || '').replace(
+    /mongodb(?:\+srv)?:\/\/[^\s"'<>]+/gi,
+    '[redacted MongoDB URI]',
+  );
+  const details = {
+    name: err?.name || 'Error',
+    code: err?.code,
+    message: redactUri(err?.message || err),
+  };
+  if (err?.cause) {
+    details.cause = {
+      name: err.cause.name,
+      code: err.cause.code,
+      message: redactUri(err.cause.message),
+    };
+  }
+  if (err?.reason?.servers instanceof Map) {
+    details.servers = Array.from(err.reason.servers, ([address, server]) => ({
+      address,
+      type: server.type,
+      error: server.error ? {
+        name: server.error.name,
+        code: server.error.code,
+        message: redactUri(server.error.message),
+      } : undefined,
+    }));
+  }
+  return details;
+}
+
 async function connect() {
   if (!isEnabled()) throw new Error('MONGODB_URI is not configured');
   if (database) return database;
@@ -94,4 +125,4 @@ async function close() {
   connectionPromise = null;
 }
 
-module.exports = { isEnabled, connect, collection, transaction, ping, close };
+module.exports = { isEnabled, connect, collection, transaction, ping, close, connectionErrorDetails };
