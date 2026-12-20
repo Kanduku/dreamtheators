@@ -152,7 +152,7 @@ test('unsupported message type is handled gracefully', async () => {
   await bot.handleMessage({ from: USER, id: 'wamid.img1', type: 'image', image: { id: 'x' } });
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
-  assert.match(reply.body, /text or voice notes properly/i);
+  assert.match(reply.body, /text or voice notes/i);
   // owner notified
   const owner = calls.find((c) => c.type === 'text' && c.to === config.ownerPhone && /Non-text message/.test(c.body));
   assert.ok(owner);

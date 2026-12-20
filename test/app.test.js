@@ -99,10 +99,12 @@ test('keyword intents map to personal bot actions', () => {
 test('AI prompt asks for professional English conversation', () => {
   const prompt = ai._test.systemPrompt();
   assert.match(prompt, /representing the owner of this WhatsApp number/i);
-  assert.match(prompt, /Reply in English only/i);
+  assert.match(prompt, /reply only in standard English/i);
+  assert.match(prompt, /Do not use Hindi, Hinglish, transliteration, or other languages/i);
+  assert.match(prompt, /Never repeat or quote non-English user text back in non-English/i);
+  assert.match(prompt, /politely explain in English that this assistant responds in English/i);
   assert.match(prompt, /warm, clear, professional, and respectful/i);
-  assert.match(prompt, /Do not present yourself as an AI, bot/i);
-  assert.match(prompt, /ask one brief clarifying question/i);
+  assert.match(prompt, /ask at most one focused clarifying question/i);
   assert.match(prompt, /Use only the approved facts and FAQ below/i);
   assert.match(prompt, /Return ONLY a JSON object/i);
   assert.doesNotMatch(prompt, /type menu/i);
@@ -121,11 +123,19 @@ test('FAQ retrieval returns relevant approved context', () => {
   assert.match(ctx, /contact/i);
 });
 
+test('English reply guard detects non-English/Hinglish and accepts English', () => {
+  assert.equal(ai._test.isEnglishReply('Hello, I can help with that.'), true);
+  assert.equal(ai._test.isEnglishReply('Aap mujhe batao price kya hai'), false);
+  assert.equal(ai._test.isEnglishReply('नमस्ते, मैं मदद कर सकता हूं।'), false);
+  assert.equal(ai._test.isEnglishReply('Main theek hoon, aap batao'), false);
+});
+
+
 test('language hint enforces English-only professional replies', () => {
-  const d = ai._test.detectLanguageHint;
-  assert.match(d('How are you?'), /Reply only in English/i);
-  assert.match(d('యాలావునావు అక్కడనుంచి'), /Reply only in English/i);
-  assert.match(d('yalavunavu akadanunchi'), /Reply only in English/i);
+  const h = ai._test.detectLanguageHint();
+  assert.match(h, /reply only in standard English/i);
+  assert.match(h, /Do not use Hindi, Hinglish, transliteration, or other languages/i);
+  assert.match(h, /Never repeat non-English text/i);
 });
 
 test('chat memory keeps recent context and expires old threads', () => {

@@ -45,6 +45,7 @@ const mode = db.getMode();
 logger.info({ storage: mode, dataDir: config.dataDir }, 'storage.mode');
 if (mode === 'sqlite') {
   followup.restore();
+  // Follow-up worker/queue is initialized lazily when Redis is configured.
   queue.start();
 } else {
   queue.start();

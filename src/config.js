@@ -43,6 +43,11 @@ const config = {
   aiEnabled: String(raw.AI_ENABLED || 'true').toLowerCase() !== 'false',
   aiTemperature: Number.isFinite(Number(raw.AI_TEMPERATURE)) ? Number(raw.AI_TEMPERATURE) : 0.2,
 
+  // Concurrency/capacity controls
+  aiConcurrency: Number(raw.AI_CONCURRENCY) || 2,
+  waSendConcurrency: Number(raw.WA_SEND_CONCURRENCY) || 5,
+  queueConcurrency: Number(raw.QUEUE_CONCURRENCY) || 5,
+
   // Language behavior: 'english_only' (default, professional) or 'mirror_customer'
   replyLanguageMode: raw.REPLY_LANGUAGE_MODE || 'english_only',
 

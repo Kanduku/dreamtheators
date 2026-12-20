@@ -11,35 +11,52 @@ const memory = require('./memory');
 const { maskPhone } = require('../utils/format');
 const { logger } = require('../utils/logger');
 
+const { createLimiter, limitByKey } = require('../utils/limit');
+const aiLimit = createLimiter(Number(process.env.AI_CONCURRENCY) || 2);
+const waLimit = createLimiter(Number(process.env.WA_SEND_CONCURRENCY) || 5);
+
+async function generateReplyLimited(text, from, opts) { return aiLimit(() => ai.generateReply(text, from, opts)); }
+async function safeSendLimited(to, body) { return waLimit(() => safeSend(to, body)); }
+
 const MAX_NAME_LEN = 80;
 const MAX_MESSAGE_LEN = 1000;
 const MAX_CONTACT_LEN = 120;
 
-// Per-sender rate limit (in-memory). Keeps the bot from spamming the Graph API.
+// Per-sender rate limit. Uses Redis when available so multiple instances share limits.
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_MAX = 12;
 const RATE_MIN_INTERVAL_MS = 1200;
 const rate = new Map();
 let rateLimitEnabled = process.env.NODE_ENV !== 'test';
 
-function rateLimit(phone) {
+async function rateLimit(phone) {
   if (!rateLimitEnabled) return 'ok';
+  const key = String(phone || 'unknown');
+  // Shared limiter across instances
+  if (config.redisUrl) {
+    try {
+      const redis = require('./redis');
+      const c = await redis.getClient();
+      if (c) {
+        const minKey = `rl:min:${key}`;
+        const min = await c.set(minKey, '1', 'PX', RATE_MIN_INTERVAL_MS, 'NX');
+        if (min !== 'OK') return 'slow';
+        const n = await c.incr(`rl:win:${key}`);
+        if (n === 1) await c.pexpire(`rl:win:${key}`, RATE_WINDOW_MS);
+        return n > RATE_MAX ? 'limit' : 'ok';
+      }
+    } catch (err) {
+      logger.warn({ err: err.message }, 'rate.redis_fallback');
+    }
+  }
+  // In-memory fallback (single instance)
   const now = Date.now();
-  const entry = rate.get(phone) || { count: 0, reset: now + RATE_WINDOW_MS, last: 0 };
-  if (now > entry.reset) {
-    entry.count = 0;
-    entry.reset = now + RATE_WINDOW_MS;
-  }
-  if (now - entry.last < RATE_MIN_INTERVAL_MS) {
-    rate.set(phone, entry);
-    return 'slow';
-  }
-  entry.count += 1;
-  entry.last = now;
-  if (rate.size > 2000) {
-    for (const [k, v] of rate) if (now > v.reset) rate.delete(k);
-  }
-  rate.set(phone, entry);
+  const entry = rate.get(key) || { count: 0, reset: now + RATE_WINDOW_MS, last: 0 };
+  if (now > entry.reset) { entry.count = 0; entry.reset = now + RATE_WINDOW_MS; }
+  if (now - entry.last < RATE_MIN_INTERVAL_MS) { rate.set(key, entry); return 'slow'; }
+  entry.count += 1; entry.last = now;
+  if (rate.size > 2000) { for (const [k, v] of rate) if (now > v.reset) rate.delete(k); }
+  rate.set(key, entry);
   return entry.count > RATE_MAX ? 'limit' : 'ok';
 }
 
@@ -215,17 +232,40 @@ async function handleUrgentHandoff(to, text) {
   return 'urgent_handoff';
 }
 
+function faqDirectReply(text) {
+  const t = String(text || '').toLowerCase().trim();
+  if (!t) return null;
+  if (/(privacy|delete my data|delete my info)/.test(t)) return null; // handled elsewhere
+  if (/(what('s| is) your name|who are you|who is this)/.test(t)) {
+    return `I assist on behalf of ${C.PROFILE.ownerName}. ${C.PROFILE.about} If you need help with something specific, please let me know.`;
+  }
+  if (/(contact|email|website|phone|reach you|social)/.test(t) && t.length < 70) {
+    return `You can reach ${C.PROFILE.ownerName} by email at ${C.PROFILE.contact.email} or via ${C.PROFILE.contact.website}. If you would like, type "message" and I can pass a note along.`;
+  }
+  if (/(hours|availability|available|when.*(reply|respond|available))/.test(t) && t.length < 80) {
+    return `${C.PROFILE.availability}. If you would like, I can take a message and have it passed along.`;
+  }
+  return null;
+}
+
 async function handleFreeform(to, text, options = {}) {
-  const reply = await ai.generateReply(text, to, options);
-  if (reply) {
-    const quick = quickRepliesFor(text);
-    if (quick.length) {
-      const r = await wa.buttons(to, reply, quick);
-      if (!r.ok) await safeSend(to, reply);
-    } else {
-      await safeSend(to, reply);
+  const direct = faqDirectReply(text);
+  if (direct) {
+    await safeSend(to, direct);
+    return 'faq_direct';
+  }
+  if (config.aiEnabled) {
+    const reply = await generateReplyLimited(text, to, options);
+    if (reply) {
+      const quick = quickRepliesFor(text);
+      if (quick.length) {
+        const r = await wa.buttons(to, reply, quick);
+        if (!r.ok) await safeSend(to, reply);
+      } else {
+        await safeSend(to, reply);
+      }
+      return 'human_reply';
     }
-    return 'human_reply';
   }
 
   // No AI configured or AI failed: still stay human, never dump a menu.
@@ -282,6 +322,11 @@ async function handleOwnerCommand(to, text) {
 
 // ---------------- main entry ----------------
 async function handleMessage(msg) {
+  if (!msg?.from) return;
+  return limitByKey(msg.from, () => handleMessageInner(msg));
+}
+
+async function handleMessageInner(msg) {
   try {
     const to = msg.from;
     const input = parseInput(msg);
@@ -295,14 +340,14 @@ async function handleMessage(msg) {
     }
 
     logEvent('message_in', { from: maskPhone(to), type: msg.type, hasId: Boolean(input.id), owner });
-    followup.cancel(to);
+    void followup.cancel(to);
 
-    const limited = rateLimit(to);
+    const limited = await rateLimit(to);
     if (limited !== 'ok') {
       metrics.inc('rateLimited');
       logEvent('rate_limited', { from: maskPhone(to), reason: limited });
       if (limited === 'limit') {
-        await safeSend(to, "Whoa, a bit quick there 😄 Give me a sec and try again.");
+        await safeSend(to, "You are sending messages a bit quickly. Please wait a moment and try again.");
         return;
       }
     }
@@ -333,7 +378,12 @@ async function handleMessage(msg) {
       t = transcript.toLowerCase();
       logEvent('audio_transcribed', { from: maskPhone(to) });
       if (config.ownerPhone && !owner) {
-        await wa.text(config.ownerPhone, `🎙️ *Voice note from +${to}*\n${transcript.slice(0, 500)}`);
+        const label = config.replyLanguageMode === 'english_only'
+          ? 'Voice note transcript (original language, for owner review):'
+          : 'Voice note transcript:';
+        await wa.text(config.ownerPhone, `🎙️ *Voice note from +${to}*
+${label}
+${transcript.slice(0, 500)}`);
       }
     }
 
@@ -345,7 +395,7 @@ async function handleMessage(msg) {
         memory.remove(to);
         ai.clearHistory(to);
         const deleted = messages.deleteForPhone(to);
-        sessions.remove(to);
+        await sessions.clear(to);
         await safeSend(to, `Your saved conversation data has been removed.${deleted ? ` (${deleted} message record(s) deleted)` : ''}`);
       }
       metrics.inc('messagesHandled');
@@ -364,7 +414,7 @@ async function handleMessage(msg) {
     const mediaOnly = ['image', 'video', 'document'].includes(input.type) && !input.text;
     if (input.unsupported || mediaOnly) {
       metrics.inc('messagesHandled');
-      await safeSend(to, "I saw that, but I can only read text or voice notes properly right now 😅 Send it as a message and I’ll get back to you.");
+      await safeSend(to, "I can only read text or voice notes at the moment. Please send your message as text and I will assist you.");
       if (config.ownerPhone && !owner) {
         await wa.text(config.ownerPhone,
           `🔔 *Non-text message received*
@@ -381,12 +431,12 @@ Message ID: ${msg.id || '-'}
     if (/^(cancel|stop|exit|reset)$/i.test(t) || input.id === 'cancel') {
       const session = await sessions.get(to);
       if (session) {
-        await sessions.remove(to);
+        await sessions.clear(to);
         metrics.inc('messageFlowAbandoned');
-        await safeSend(to, 'No worries, cancelled 👍 What else is up?');
+        await safeSend(to, 'No problem, I have cancelled that. How else may I assist you?');
         logEvent('flow_cancelled', { from: maskPhone(to), step: session.step });
       } else {
-        await safeSend(to, 'Nothing to cancel — what’s on your mind?');
+        await safeSend(to, 'There is nothing to cancel right now. How may I assist you?');
       }
       metrics.inc('messagesHandled');
       return;
@@ -399,7 +449,7 @@ Message ID: ${msg.id || '-'}
     if (!intent && (!session || t === 'menu')) intent = keywordIntent(t);
 
     if (intent && session) {
-      await sessions.remove(to);
+      await sessions.clear(to);
       metrics.inc('messageFlowAbandoned');
       logEvent('flow_abandoned', { from: maskPhone(to), step: session.step, reason: 'menu_intent' });
     }
@@ -407,7 +457,7 @@ Message ID: ${msg.id || '-'}
     if (!intent && session) {
       await continueMessageFlow(to, session, input);
       metrics.inc('messagesHandled');
-      followup.schedule(to, "Just checking in. If you would like to continue, I am here to assist you.");
+      void followup.schedule(to, "Just checking in. If you would like to continue, I am here to assist you.");
       return;
     }
 
@@ -422,17 +472,17 @@ Message ID: ${msg.id || '-'}
     switch (intent) {
       case 'menu':
         await sendMenu(to);
-        followup.cancel(to);
+        void followup.cancel(to);
         break;
       case 'message':
         await startMessageFlow(to);
         outcome = 'message_flow_start';
-        followup.cancel(to);
+        void followup.cancel(to);
         break;
       default: {
         const options = { away: !isWithinBusinessHours(), sentiment: detectSentiment(input.text) };
         outcome = await handleFreeform(to, input.text, options);
-        followup.schedule(to);
+        void followup.schedule(to);
       }
     }
 
@@ -492,7 +542,7 @@ async function continueMessageFlow(to, s, input) {
       return followUpButtonsOrConfirm(to, 'Please confirm: would you like me to send this message, or cancel it?');
 
     default:
-      await sessions.remove(to);
+      await sessions.clear(to);
       metrics.inc('messageFlowAbandoned');
       return safeSend(to, "Let's start over. How may I assist you?");
   }
@@ -515,7 +565,7 @@ function summary(d) {
 }
 
 async function finalise(to, s) {
-  await sessions.remove(to);
+  await sessions.clear(to);
   const d = s.data;
   const id = `MSG-${randomBytes(4).toString('hex').toUpperCase()}`;
 

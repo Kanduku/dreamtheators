@@ -5,7 +5,6 @@ const { validateWebhookPayload } = require('../utils/validate');
 const { logger } = require('../utils/logger');
 const metrics = require('../services/metrics');
 const { verifySignature } = require('../utils/signature');
-const { handleMessage } = require('../services/bot');
 const { enqueueWhatsAppMessage } = require('../services/queue');
 
 const router = express.Router();
@@ -28,15 +27,26 @@ function rateLimited(req) {
   return entry.count > RATE_MAX;
 }
 
-// De-dupe retried deliveries. Uses durable sqlite when available.
+// De-dupe retried deliveries. Durable in sqlite; shared in Redis when available.
 const SEEN_TTL = 5 * 60 * 1000;
 const seen = new Map();
 
-function isDuplicate(id) {
+async function isDuplicate(id) {
   if (!id) return false;
   const now = Date.now();
+  // Redis/shared dedupe
+  if (config.redisUrl) {
+    try {
+      const redis = require('../services/redis');
+      const c = await redis.getClient();
+      if (c) {
+        const key = `dedupe:${id}`;
+        const set = await c.set(key, '1', 'PX', SEEN_TTL, 'NX');
+        return set !== 'OK';
+      }
+    } catch {}
+  }
   if (db.getMode() === 'sqlite') {
-    // Store a marker with TTL; duplicate if it already exists.
     const existing = db.kvGet('dedupe', id);
     if (existing) return true;
     db.kvSet('dedupe', id, { at: now }, SEEN_TTL);
@@ -51,7 +61,7 @@ function isDuplicate(id) {
   return false;
 }
 
-// 1) Verification handshake: Meta calls this when you click "Verify and save"
+// 1) Verification handshake
 router.get('/', (req, res) => {
   if (rateLimited(req)) return res.sendStatus(429);
   const { 'hub.mode': mode, 'hub.verify_token': token, 'hub.challenge': challenge } = req.query;
@@ -64,46 +74,54 @@ router.get('/', (req, res) => {
 });
 
 // 2) Incoming messages & status updates
-router.post('/', (req, res) => {
-  // POSTs are already authenticated by the signature, so don't rate-limit Meta's IP here.
+router.post('/', async (req, res) => {
   if (!verifySignature(req.rawBody, req.get('x-hub-signature-256'), config.appSecret)) {
     logger.warn('webhook.bad_signature');
     return res.sendStatus(401);
   }
-  res.sendStatus(200); // ACK immediately, process afterwards
 
   const body = req.body;
   const payloadCheck = validateWebhookPayload(body);
-  if (!payloadCheck.ok) { logger.warn({ errors: payloadCheck.errors }, 'webhook.invalid_payload'); return; }
+  if (!payloadCheck.ok) {
+    logger.warn({ errors: payloadCheck.errors }, 'webhook.invalid_payload');
+    return res.sendStatus(400);
+  }
 
-  for (const entry of body.entry || []) {
-    for (const change of entry.changes || []) {
-      const value = change.value || {};
-      for (const status of value.statuses || []) {
-        if (status.id) {
-          try { db.updateOutboundStatus(status.id, status.status, status); } catch {}
-        }
-        if (status.status === 'failed' || status.status === 'warning') {
-          metrics.inc('deliveryFailures');
-          logger.warn({ status: status.status, to: status.recipient_id, code: status.errors?.[0]?.code }, 'webhook.delivery_issue');
-        } else {
-          logger.info({ status: status.status, to: status.recipient_id }, 'webhook.status');
-        }
-      }
-      for (const msg of value.messages || []) {
-        if (isDuplicate(msg.id)) continue;
-        metrics.inc('messagesIn');
-        // Persist before processing so ACKed messages survive restarts/crashes.
-        Promise.resolve(enqueueWhatsAppMessage(msg)).then((enqueued) => {
-          if (!enqueued) {
-            // Fallback: process inline rather than lose the message.
-            return handleMessage(msg);
+  try {
+    // Persist/enqueue before ACK so accepted webhooks are not lost on restart.
+    for (const entry of body.entry || []) {
+      for (const change of entry.changes || []) {
+        const value = change.value || {};
+        for (const status of value.statuses || []) {
+          if (status.id) {
+            try { db.updateOutboundStatus(status.id, status.status, status); } catch {}
           }
-        }).catch((err) => logger.error({ err: err.message }, 'bot.enqueue_or_handle_error'));
+          if (status.status === 'failed' || status.status === 'warning') {
+            metrics.inc('deliveryFailures');
+            logger.warn({ status: status.status, to: status.recipient_id, code: status.errors?.[0]?.code }, 'webhook.delivery_issue');
+          } else {
+            logger.info({ status: status.status, to: status.recipient_id }, 'webhook.status');
+          }
+        }
+
+        for (const msg of value.messages || []) {
+          if (await isDuplicate(msg.id)) continue;
+          metrics.inc('messagesIn');
+          const enqueued = await enqueueWhatsAppMessage(msg);
+          if (!enqueued) {
+            // Last resort: do not ACK as safely queued.
+            logger.error({ id: msg.id }, 'webhook.enqueue_failed');
+            return res.status(503).json({ error: 'queue_unavailable' });
+          }
+        }
       }
     }
+    return res.sendStatus(200);
+  } catch (err) {
+    logger.error({ err: err.message }, 'webhook.enqueue_error');
+    // Do not ACK if we couldn't safely queue.
+    return res.status(503).json({ error: 'queue_unavailable' });
   }
-  return undefined;
 });
 
 module.exports = router;

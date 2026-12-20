@@ -51,8 +51,15 @@ async function startBull() {
     const worker = new Worker('wa-events', async (job) => {
       if (job.name === 'wa_message') await handleMessage(job.data.msg);
       else logger.warn({ name: job.name }, 'queue.unknown_job');
-    }, { connection, concurrency: 5 });
-    worker.on('failed', (job, err) => logger.error({ jobId: job?.id, err: err?.message }, 'queue.job_failed'));
+    }, { connection, concurrency: Number(config.queueConcurrency) || 5 });
+    worker.on('failed', async (job, err) => {
+      const attempts = job?.opts?.attempts || 1;
+      const made = job?.attemptsMade || 0;
+      logger.error({ jobId: job?.id, attemptsMade: made, attempts, err: err?.message }, 'queue.job_failed');
+      if (made >= attempts) {
+        try { const { Queue } = require('bullmq'); const dlq = new Queue('wa-events-dlq', { connection }); await dlq.add('dead', { name: job?.name, data: job?.data, err: err?.message, failedAt: new Date().toISOString() }, { removeOnComplete: 1000 }); await dlq.close(); } catch {}
+      }
+    });
     bull = { queue, worker, connection };
     logger.info('queue.bullmq_enabled');
     return bull;
@@ -82,16 +89,23 @@ async function enqueueWhatsAppMessage(msg) {
     if (ok) scheduleDrain(50);
     return ok;
   }
-  // JSON durable fallback
+  // JSON durable fallback (awaited so webhook can ACK only after persist)
   const job = fileQueue.then(async () => {
     const rows = await readJsonl(queueFile());
-    if (rows.some((r) => r.id === id)) return;
+    if (rows.some((r) => r.id === id)) return false;
     rows.push({ id, kind: 'wa_message', payload: msg, attempts: 0, nextAt: Date.now(), createdAt: Date.now() });
     await writeJsonl(queueFile(), rows);
-  }).catch((err) => logger.error({ err: err.message }, 'queue.enqueue_failed'));
+    return true;
+  });
   fileQueue = job.then(() => {}, () => {});
-  scheduleDrain(50);
-  return true;
+  try {
+    const ok = await job;
+    scheduleDrain(50);
+    return ok !== false;
+  } catch (err) {
+    logger.error({ err: err.message }, 'queue.enqueue_failed');
+    return false;
+  }
 }
 
 function scheduleDrain(delay = 500) {

@@ -1,97 +1,111 @@
+/**
+ * Session store (durable + Redis-aware).
+ * - Redis (when REDIS_URL set): shared across instances.
+ * - SQLite (node:sqlite available): durable local.
+ * - JSON file fallback: single-instance local.
+ */
 const fs = require('fs');
 const path = require('path');
 const config = require('../config');
 const db = require('./db');
+const redis = require('./redis');
+const { logger } = require('../utils/logger');
 
-const TTL = 30 * 60 * 1000;
-const sessions = new Map();
-let loaded = false;
-let writeQueue = Promise.resolve();
+const SESSION_TTL_MS = 30 * 60 * 1000;
+const sessions = new Map(); // memory mirror
+const timers = new Map();
+let onExpire = null;
 
-const file = () => path.join(config.dataDir, 'sessions.json');
-const NS = 'sessions';
+const rkey = (phone) => `session:${phone}`;
 
-function load() {
-  if (loaded) return;
-  loaded = true;
-  if (db.getMode() === 'sqlite') {
-    for (const [phone, session] of db.kvEntries(NS)) {
-      if (session && Date.now() - (session.ts || 0) <= TTL) sessions.set(phone, session);
-    }
-    return;
-  }
+function file() { return path.join(config.dataDir, 'sessions.json'); }
+function ensureDir() { fs.mkdirSync(config.dataDir, { recursive: true }); }
+
+async function persistToFile() {
+  if (db.getMode() === 'sqlite' || redis.isEnabled()) return;
+  ensureDir();
+  const data = Object.fromEntries(sessions);
+  const tmp = file() + '.tmp';
   try {
-    const rows = JSON.parse(fs.readFileSync(file(), 'utf8'));
-    if (!Array.isArray(rows)) return;
-    for (const [phone, session] of rows) {
-      if (session && Date.now() - (session.ts || 0) <= TTL) sessions.set(phone, session);
+    await fs.promises.writeFile(tmp, JSON.stringify(data), 'utf8');
+    await fs.promises.rename(tmp, file());
+  } catch (err) { logger.warn({ err: err.message }, 'sessions.persist_failed'); }
+}
+function persist() { void persistToFile(); }
+
+function loadFromFile() {
+  if (db.getMode() === 'sqlite' || redis.isEnabled()) return;
+  try {
+    const raw = fs.readFileSync(file(), 'utf8');
+    const data = JSON.parse(raw);
+    const now = Date.now();
+    for (const [phone, session] of Object.entries(data)) {
+      if (now - (session.updatedAt || 0) < SESSION_TTL_MS) sessions.set(phone, session);
     }
-  } catch (err) {
-    if (err.code !== 'ENOENT') console.warn('[sessions] could not load:', err.message);
-  }
+  } catch (err) { if (err.code !== 'ENOENT') logger.warn({ err: err.message }, 'sessions.load_failed'); }
 }
 
-function prune() {
-  let changed = false;
-  for (const [phone, session] of sessions) {
-    if (Date.now() - session.ts > TTL) {
-      sessions.delete(phone);
-      changed = true;
-      if (db.getMode() === 'sqlite') db.kvDelete(NS, phone);
-    }
-  }
-  return changed;
+function clearTimer(phone) { const t = timers.get(phone); if (t) clearTimeout(t); timers.delete(phone); }
+function schedule(phone) {
+  clearTimer(phone);
+  const t = setTimeout(async () => {
+    const session = await get(phone);
+    if (!session) return;
+    sessions.delete(phone);
+    timers.delete(phone);
+    if (redis.isEnabled()) await redis.del(rkey(phone));
+    else if (db.getMode() === 'sqlite') db.kvDelete('sessions', phone);
+    else persist();
+    if (typeof onExpire === 'function') { try { await onExpire(phone, session); } catch (err) { logger.error({ err: err.message }, 'sessions.expire_handler_failed'); } }
+  }, SESSION_TTL_MS);
+  if (typeof t.unref === 'function') t.unref();
+  timers.set(phone, t);
 }
 
-function persist() {
-  if (db.getMode() === 'sqlite') return Promise.resolve();
-  writeQueue = writeQueue
-    .then(async () => {
-      await fs.promises.mkdir(config.dataDir, { recursive: true });
-      const target = file();
-      const temp = `${target}.tmp`;
-      await fs.promises.writeFile(temp, JSON.stringify([...sessions.entries()]), 'utf8');
-      await fs.promises.rename(temp, target);
-    })
-    .catch((err) => console.warn('[sessions] could not persist:', err.message));
-  return writeQueue;
-}
+function setExpireHandler(fn) { onExpire = fn; }
 
 async function get(phone) {
-  load();
-  const pruned = prune();
+  if (redis.isEnabled()) {
+    const session = await redis.getJson(rkey(phone));
+    if (!session) { sessions.delete(phone); clearTimer(phone); return null; }
+    sessions.set(phone, session);
+    return session;
+  }
+  if (db.getMode() === 'sqlite') {
+    const session = db.kvGet('sessions', phone);
+    if (!session) { sessions.delete(phone); clearTimer(phone); return null; }
+    sessions.set(phone, session);
+    return session;
+  }
   const session = sessions.get(phone);
-  if (!session) {
-    if (pruned) await persist();
-    return null;
-  }
-  if (Date.now() - session.ts > TTL) {
-    sessions.delete(phone);
-    if (db.getMode() === 'sqlite') db.kvDelete(NS, phone);
-    else await persist();
-    return null;
-  }
-  session.ts = Date.now();
-  if (db.getMode() === 'sqlite') db.kvSet(NS, phone, session, TTL);
-  else await persist(); // persist refreshed timestamp so active chats survive restarts
+  if (!session) return null;
+  if (Date.now() - session.updatedAt > SESSION_TTL_MS) { sessions.delete(phone); clearTimer(phone); persist(); return null; }
   return session;
 }
 
-async function set(phone, value) {
-  load();
-  prune();
-  const session = { ...value, ts: Date.now() };
-  sessions.set(phone, session);
-  if (db.getMode() === 'sqlite') db.kvSet(NS, phone, session, TTL);
-  else await persist();
+async function set(phone, patch) {
+  const current = (await get(phone)) || { phone, step: null, data: {} };
+  const next = { ...current, ...patch, phone, updatedAt: Date.now() };
+  sessions.set(phone, next);
+  if (redis.isEnabled()) await redis.setJson(rkey(phone), next, SESSION_TTL_MS);
+  else if (db.getMode() === 'sqlite') db.kvSet('sessions', phone, next, SESSION_TTL_MS);
+  else persist();
+  schedule(phone);
+  return next;
 }
 
-async function remove(phone) {
-  load();
-  const removed = sessions.delete(phone);
-  if (db.getMode() === 'sqlite') db.kvDelete(NS, phone);
-  else if (removed) await persist();
-  return removed;
+async function clear(phone) {
+  sessions.delete(phone); clearTimer(phone);
+  if (redis.isEnabled()) await redis.del(rkey(phone));
+  else if (db.getMode() === 'sqlite') db.kvDelete('sessions', phone);
+  else persist();
 }
 
-module.exports = { get, set, remove, TTL };
+async function touch(phone) {
+  const session = await get(phone);
+  if (session) { session.updatedAt = Date.now(); await set(phone, session); }
+}
+
+loadFromFile();
+
+module.exports = { get, set, clear, touch, setExpireHandler, SESSION_TTL_MS, _test: { sessions, timers } };

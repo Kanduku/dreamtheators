@@ -1,81 +1,130 @@
+/**
+ * Follow-up scheduler.
+ * - Redis/BullMQ: delayed job (shared across instances) when REDIS_URL is set.
+ * - SQLite/JSON fallback: in-memory timers restored from durable store.
+ */
 const config = require('../config');
+const db = require('./db');
 const wa = require('./whatsapp');
 const metrics = require('./metrics');
-const db = require('./db');
+const { logger } = require('../utils/logger');
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_TEXT = 'Just checking in. If you would like to continue, I am here to assist you.';
-const NS = 'followups';
+const timers = new Map(); // phone -> Timeout (fallback mode)
+let queue = null;
+let worker = null;
 
-const timers = new Map();
+function canUseBull() { return Boolean(config.redisUrl); }
 
-function cancel(to) {
-  const entry = timers.get(to);
-  if (entry) clearTimeout(entry.timer);
-  timers.delete(to);
-  if (db.getMode() === 'sqlite') db.kvDelete(NS, to);
-  return Boolean(entry);
-}
-
-function touch(to) {
-  const entry = timers.get(to);
-  if (entry) entry.lastInboundAt = Date.now();
-  if (db.getMode() === 'sqlite') {
-    const rec = db.kvGet(NS, to);
-    if (rec) { rec.lastInboundAt = Date.now(); db.kvSet(NS, to, rec); }
-  }
-}
-
-async function fire(to, entry) {
-  timers.delete(to);
-  if (db.getMode() === 'sqlite') db.kvDelete(NS, to);
-  const age = Date.now() - (entry.lastInboundAt || Date.now());
+async function getQueue() {
+  if (!canUseBull()) return null;
+  if (queue) return queue;
   try {
-    if (age >= DAY_MS) {
-      // Outside the 24-hour window: only an approved template can reach them.
-      await wa.template(to, config.templateName, config.templateLang);
-    } else {
-      await wa.text(to, entry.text || DEFAULT_TEXT);
-    }
-    metrics.inc('followupsSent');
+    const { Queue, Worker } = require('bullmq');
+    const IORedis = require('ioredis');
+    const connection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false });
+    queue = new Queue('wa-followups', { connection });
+    // Worker processes delayed follow-ups (runs in every instance; BullMQ distributes jobs).
+    worker = new Worker('wa-followups', async (job) => {
+      const { phone, text } = job.data || {};
+      if (!phone) return;
+      const r = await wa.sendFollowUp(phone, text || undefined);
+      if (r.ok) { metrics.inc('followupsSent'); logger.info({ to: 'redacted' }, 'followup.sent'); }
+      else { metrics.inc('followupsFailed'); throw new Error('followup_send_failed'); }
+    }, { connection, concurrency: 2 });
+    worker.on('failed', (job, err) => logger.warn({ jobId: job?.id, err: err?.message }, 'followup.job_failed'));
+    return queue;
   } catch (err) {
-    console.warn('[followup] send failed:', err.message);
+    logger.warn({ err: err.message }, 'followup.bullmq_unavailable');
+    return null;
   }
 }
 
-function schedule(to, text = DEFAULT_TEXT, delayMs = config.followupDelayMs) {
-  if (!config.followupEnabled || !to || to === config.ownerPhone) return false;
-  cancel(to);
+function fallbackStore(phone, payload) {
+  if (db.getMode() === 'sqlite') db.kvSet('followups', phone, payload, config.followupDelayMs + 60000);
+}
+function fallbackDelete(phone) {
+  if (db.getMode() === 'sqlite') db.kvDelete('followups', phone);
+}
 
-  const dueAt = Date.now() + delayMs;
-  const entry = { timer: null, text, lastInboundAt: Date.now(), dueAt };
-  const fireIn = Math.max(0, dueAt - Date.now());
-  entry.timer = setTimeout(() => void fire(to, entry), fireIn);
-  if (typeof entry.timer.unref === 'function') entry.timer.unref();
-  timers.set(to, entry);
-  if (db.getMode() === 'sqlite') db.kvSet(NS, to, { text, lastInboundAt: entry.lastInboundAt, dueAt });
-  return true;
+async function schedule(phone, text) {
+  if (!config.followupEnabled || !phone) return;
+  if (canUseBull()) {
+    const q = await getQueue();
+    if (q) {
+      const jobId = `followup:${phone}`;
+      try { await q.remove(jobId); } catch {}
+      await q.add('followup', { phone, text: text || null }, {
+        jobId,
+        delay: config.followupDelayMs,
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 30000 },
+        removeOnComplete: 100,
+        removeOnFail: 100,
+      });
+      return;
+    }
+  }
+  // fallback
+  const existing = timers.get(phone);
+  if (existing) clearTimeout(existing);
+  const payload = { phone, text: text || null, dueAt: Date.now() + config.followupDelayMs };
+  fallbackStore(phone, payload);
+  const t = setTimeout(async () => {
+    timers.delete(phone);
+    fallbackDelete(phone);
+    try {
+      const r = await wa.sendFollowUp(phone, text);
+      if (r.ok) { metrics.inc('followupsSent'); logger.info('followup.sent'); }
+      else { metrics.inc('followupsFailed'); }
+    } catch (err) {
+      metrics.inc('followupsFailed');
+      logger.warn({ err: err.message }, 'followup.failed');
+    }
+  }, config.followupDelayMs);
+  if (typeof t.unref === 'function') t.unref();
+  timers.set(phone, t);
+}
+
+async function cancel(phone) {
+  if (canUseBull()) {
+    const q = await getQueue();
+    if (q) { try { await q.remove(`followup:${phone}`); } catch {} }
+  }
+  const t = timers.get(phone);
+  if (t) clearTimeout(t);
+  timers.delete(phone);
+  fallbackDelete(phone);
 }
 
 function restore() {
-  if (db.getMode() !== 'sqlite') return 0;
-  let n = 0;
-  for (const [to, rec] of db.kvEntries(NS)) {
-    if (!rec || !rec.dueAt) continue;
-    const delay = Math.max(0, Number(rec.dueAt) - Date.now());
-    const entry = { timer: null, text: rec.text || DEFAULT_TEXT, lastInboundAt: rec.lastInboundAt || Date.now(), dueAt: rec.dueAt };
-    entry.timer = setTimeout(() => void fire(to, entry), delay);
-    if (typeof entry.timer.unref === 'function') entry.timer.unref();
-    timers.set(to, entry);
-    n += 1;
+  if (canUseBull() || db.getMode() !== 'sqlite') return;
+  const rows = db.kvEntries('followups');
+  const now = Date.now();
+  for (const [phone, value] of rows) {
+    const dueAt = Number(value?.dueAt || 0);
+    const delay = Math.max(0, dueAt - now);
+    const text = value?.text || null;
+    const t = setTimeout(async () => {
+      timers.delete(phone);
+      fallbackDelete(phone);
+      try { const r = await wa.sendFollowUp(phone, text); if (r.ok) metrics.inc('followupsSent'); } catch { metrics.inc('followupsFailed'); }
+    }, delay);
+    if (typeof t.unref === 'function') t.unref();
+    timers.set(phone, t);
   }
-  if (n) console.log(`[followup] restored ${n} pending follow-up(s)`);
-  return n;
+  if (rows.length) logger.info({ count: rows.length }, 'followup.restored');
 }
 
 function clearAll() {
-  for (const entry of timers.values()) clearTimeout(entry.timer);
+  for (const t of timers.values()) clearTimeout(t);
   timers.clear();
 }
 
-module.exports = { schedule, cancel, touch, restore, clearAll, DAY_MS, DEFAULT_TEXT, _test: { clearAll } };
+async function stop() {
+  clearAll();
+  try { if (worker) await worker.close(); } catch {}
+  try { if (queue) await queue.close(); } catch {}
+  worker = null; queue = null;
+}
+
+module.exports = { schedule, cancel, restore, clearAll, getQueue, stop, _test: { timers } };

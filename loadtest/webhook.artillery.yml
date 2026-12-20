@@ -1,0 +1,31 @@
+config:
+  target: "http://localhost:3000"
+  phases:
+    - duration: 30
+      arrivalRate: 2
+      name: warmup
+    - duration: 60
+      arrivalRate: 5
+      name: ramp
+  defaults:
+    headers:
+      Content-Type: application/json
+scenarios:
+  - name: webhook message
+    flow:
+      - post:
+          url: "/webhook"
+          # NOTE: signature header must be computed to match APP_SECRET.
+          # Prefer the k6 script for signed requests, or disable signature check in a local load-test env only.
+          json:
+            object: whatsapp_business_account
+            entry:
+              - changes:
+                  - value:
+                      messages:
+                        - from: "911234567890"
+                          id: "wamid.artillery.{{ $randomNumber(1,100000000) }}"
+                          timestamp: "1734652800"
+                          type: text
+                          text:
+                            body: "Hello, what services do you offer?"

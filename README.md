@@ -140,3 +140,14 @@ npm run send-template
 - The bot can only send free-form replies within 24 hours of the user's last message; to message first you need approved templates.
 - Conversation state is in memory / a small local file (30-minute timeout).
 - `DEFAULT_COUNTRY_CODE` defaults to `91` (India) for 10-digit numbers; change it if needed.
+
+
+## Durable storage & reliability
+
+- **Safe ACK:** incoming webhooks are signature/payload-validated, deduped, and enqueued/persisted before returning `200`. If enqueue/persist fails, the webhook returns `503` so Meta can retry (no silent loss on restart).
+- **Durable queue + retries + DLQ:** inbound messages are processed with retries/backoff. With `REDIS_URL`, BullMQ is used (recommended for multi-instance) and exhausted jobs go to a dead-letter queue (`wa-events-dlq`). Without Redis, a durable local queue is used (SQLite `node:sqlite` when available, JSONL fallback) with dead-letter file/status after max attempts.
+- **Stateless/shared state (Redis mode):** dedupe, rate limits, sessions, and delayed follow-ups are shared across instances. Local mode stores state durably on disk (single-instance).
+- **Conversation order:** messages are partitioned by sender/conversation so one person's messages are handled in sequence (Redis lock + local key queue).
+- **Concurrency controls:** Gemini and WhatsApp calls are limited (`AI_CONCURRENCY`, `WA_SEND_CONCURRENCY`); queue worker concurrency is controlled (`QUEUE_CONCURRENCY`).
+- **Cost/latency control:** approved simple FAQs are answered directly in code; Gemini is used for open-ended messages.
+- **Load testing:** see `loadtest/README.md` (`k6`/Artillery). Mock Gemini and WhatsApp during load tests; Promptfoo is for reply quality only.
