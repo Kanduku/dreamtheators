@@ -58,7 +58,7 @@ const config = {
 
 config.isProduction = raw.NODE_ENV === 'production' || raw.RENDER === 'true';
 config.missing = ['verifyToken', 'whatsappToken', 'phoneNumberId', 'appSecret']
-  .concat(config.isProduction ? ['mongoUri'] : [])
+  .concat(config.isProduction ? ['mongoUri', 'adminDashboardToken'] : [])
   .filter((key) => !config[key]);
 config.strict = config.isProduction;
 

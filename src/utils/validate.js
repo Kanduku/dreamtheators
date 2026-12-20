@@ -19,6 +19,7 @@ function envSchema() {
     WHATSAPP_TOKEN: z.string().min(1).optional(),
     PHONE_NUMBER_ID: z.string().min(1).optional(),
     APP_SECRET: z.string().min(1).optional(),
+    ADMIN_DASHBOARD_TOKEN: z.string().min(32).optional(),
     GRAPH_VERSION: z.string().optional(),
     OWNER_PHONE: z.string().optional(),
     DATA_DIR: z.string().optional(),
@@ -38,6 +39,9 @@ function validateEnv(raw) {
       return { ok: false, errors: r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`), data: raw };
     }
     const errors = [];
+    if (raw.ADMIN_DASHBOARD_TOKEN && String(raw.ADMIN_DASHBOARD_TOKEN).length < 32) {
+      errors.push('ADMIN_DASHBOARD_TOKEN must be at least 32 characters');
+    }
     if (raw.MONGODB_URI && !/^mongodb(?:\+srv)?:\/\//i.test(String(raw.MONGODB_URI))) errors.push('MONGODB_URI must use the mongodb:// or mongodb+srv:// scheme');
     return { ok: errors.length === 0, errors, data: r.data };
   }

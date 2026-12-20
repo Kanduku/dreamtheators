@@ -45,7 +45,7 @@ npm run check             # syntax + secret scan + tests
 
 ### Owner dashboard
 
-The React owner dashboard lives in the sibling `frontend/` directory. Set a long, random `ADMIN_DASHBOARD_TOKEN` in the backend `.env` and configure the same secret in your production environment. Dashboard APIs require that key as a bearer token, MongoDB, and HTTPS in production; the UI keeps it only in the current browser tab. Do not put the key in frontend environment variables or source control.
+The React owner dashboard lives in the sibling `frontend/` directory. Set a random `ADMIN_DASHBOARD_TOKEN` of at least 32 characters in the backend `.env` and configure the same secret in your production environment. Production startup requires both this token and `MONGODB_URI`. Dashboard APIs require that key as a bearer token and HTTPS in production; the UI keeps it only in the current browser tab. Do not put the key in frontend environment variables or source control.
 
 Run the backend and frontend in separate terminals:
 
@@ -57,7 +57,7 @@ npm start
 npm start
 ```
 
-The frontend runs at `http://localhost:3001` and proxies `/api/admin` to the backend at `http://localhost:3000`. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
+The frontend runs at `http://localhost:3001` and proxies `/api/admin` to `https://dreamtheators.onrender.com`. To use a local backend instead, change the frontend `proxy` in `frontend/package.json` to `http://localhost:3000`. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
 
 The dashboard stores weekly busy periods and date exceptions in MongoDB, checks those periods before collecting appointment requests, and lets the owner review/confirm requests or resume conversations paused for human handoff. Unblocked times are not treated as confirmed availability.
 

@@ -16,9 +16,11 @@ const { keywordIntent } = bot;
 const wa = require('../src/services/whatsapp');
 const sessions = require('../src/services/sessions');
 const config = require('../src/config');
+const mongo = require('../src/services/mongo');
 const metrics = require('../src/services/metrics');
 const { saveMessage } = require('../src/services/messages');
 const { maskPhone } = require('../src/utils/format');
+const { validateEnv } = require('../src/utils/validate');
 const ai = require('../src/services/ai');
 const frontendBuild = path.resolve(__dirname, '../../frontend/build');
 
@@ -91,6 +93,61 @@ test('owner dashboard API requires a configured bearer key and MongoDB', async (
   assert.equal(unavailable.status, 503);
   assert.equal((await unavailable.json()).error, 'mongodb_required');
   config.adminDashboardToken = previous;
+});
+
+test('owner dashboard saves schedule and previews a busy appointment time', async () => {
+  const previousToken = config.adminDashboardToken;
+  const previousIsEnabled = mongo.isEnabled;
+  const previousCollection = mongo.collection;
+  let savedSchedule = null;
+  config.adminDashboardToken = 'test-dashboard-key';
+  mongo.isEnabled = () => true;
+  mongo.collection = async (name) => {
+    assert.equal(name, 'owner_schedule');
+    return {
+      findOne: async () => savedSchedule,
+      updateOne: async (_filter, update) => { savedSchedule = update.$set; },
+    };
+  };
+  const headers = { Authorization: 'Bearer test-dashboard-key' };
+  try {
+    const initial = await fetch(`${base}/api/admin/schedule`, { headers });
+    assert.equal(initial.status, 200);
+    assert.deepEqual(await initial.json(), { timezone: 'Asia/Kolkata', weeklyBusy: [], exceptions: [] });
+
+    const schedule = {
+      timezone: 'Asia/Kolkata',
+      weeklyBusy: [{ id: 'class', label: 'Class', days: [1], start: '09:00', end: '13:00' }],
+      exceptions: [],
+    };
+    const saved = await fetch(`${base}/api/admin/schedule`, {
+      method: 'PUT',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify(schedule),
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(await saved.json(), schedule);
+
+    const preview = await fetch(`${base}/api/admin/preview`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dateTime: '2026-12-21T09:30' }),
+    });
+    const previewBody = await preview.json();
+    assert.equal(preview.status, 200);
+    assert.equal(previewBody.busy.label, 'Class');
+    assert.match(previewBody.reply, /until 1:00 PM/i);
+  } finally {
+    config.adminDashboardToken = previousToken;
+    mongo.isEnabled = previousIsEnabled;
+    mongo.collection = previousCollection;
+  }
+});
+
+test('dashboard token validation rejects short secrets', () => {
+  const result = validateEnv({ ADMIN_DASHBOARD_TOKEN: 'short-dashboard-key' });
+  assert.equal(result.ok, false);
+  assert.match(result.errors.join(' '), /ADMIN_DASHBOARD_TOKEN.*32 character/i);
 });
 
 test('POST /webhook rejects missing/invalid signature', async () => {
