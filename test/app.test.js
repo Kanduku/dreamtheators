@@ -153,6 +153,7 @@ test('dashboard contact list requires consent and sends only to selected opted-i
   const previousSendText = wa.text;
   const contacts = new Map();
   const sent = [];
+  let textResult = { ok: true };
   config.adminDashboardToken = 'test-dashboard-key';
   mongo.isEnabled = () => true;
   mongo.collection = async (name) => {
@@ -179,7 +180,7 @@ test('dashboard contact list requires consent and sends only to selected opted-i
   };
   wa.text = async (to, message) => {
     sent.push({ to, message });
-    return { ok: true };
+    return textResult;
   };
   const headers = { Authorization: 'Bearer test-dashboard-key', 'Content-Type': 'application/json' };
   try {
@@ -190,6 +191,22 @@ test('dashboard contact list requires consent and sends only to selected opted-i
     });
     assert.equal(missingConsent.status, 400);
     assert.equal((await missingConsent.json()).error, 'consent_required');
+
+    const invalidLocalNumber = await fetch(`${base}/api/admin/recipients`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ countryCode: '+91', localNumber: '987654321', consent: true }),
+    });
+    assert.equal(invalidLocalNumber.status, 400);
+    assert.equal((await invalidLocalNumber.json()).error, 'invalid_phone');
+
+    const splitNumber = await fetch(`${base}/api/admin/recipients`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ countryCode: '+91', localNumber: '9876543210', consent: true }),
+    });
+    assert.equal(splitNumber.status, 201);
+    assert.equal((await splitNumber.json()).phone, '919876543210');
 
     for (const phone of ['15551234567', '447700900123']) {
       const added = await fetch(`${base}/api/admin/recipients`, {
@@ -202,7 +219,7 @@ test('dashboard contact list requires consent and sends only to selected opted-i
 
     const list = await fetch(`${base}/api/admin/recipients`, { headers });
     assert.equal(list.status, 200);
-    assert.equal((await list.json()).length, 2);
+    assert.equal((await list.json()).length, 3);
 
     const campaign = await fetch(`${base}/api/admin/send`, {
       method: 'POST',
@@ -216,6 +233,23 @@ test('dashboard contact list requires consent and sends only to selected opted-i
       results: [{ phone: '15551234567', name: '', status: 'sent', reason: null }],
     });
     assert.deepEqual(sent, [{ to: '15551234567', message: 'A single message' }]);
+
+    textResult = {
+      ok: false,
+      results: [{
+        ok: false,
+        status: 400,
+        data: { error: { code: 131047, message: 'Re-engagement message required' } },
+      }],
+    };
+    const failedCampaign = await fetch(`${base}/api/admin/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ recipientIds: ['15551234567'], message: 'A follow-up', confirm: true }),
+    });
+    const failedResult = await failedCampaign.json();
+    assert.equal(failedResult.results[0].status, 'failed');
+    assert.equal(failedResult.results[0].reason, 'WhatsApp error 131047: Re-engagement message required');
   } finally {
     config.adminDashboardToken = previousToken;
     mongo.isEnabled = previousIsEnabled;

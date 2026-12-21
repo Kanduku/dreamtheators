@@ -208,7 +208,7 @@ async function drainScheduledMessages() {
           result = await wa.text(contact.phone, personalized);
         }
         if (!result.ok) {
-          results.push({ id: key, phone: contact.phone, status: 'failed', reason: String(result.data?.error?.message || result.error || result.status || 'send_failed').slice(0, 200), at: new Date() });
+          results.push({ id: key, phone: contact.phone, status: 'failed', reason: wa.failureReason(result), at: new Date() });
         } else {
           results.push({ id: key, phone: contact.phone, status: 'sent', at: new Date() });
         }
@@ -217,6 +217,7 @@ async function drainScheduledMessages() {
       }
       const sentCount = results.filter((r) => r.status === 'sent').length;
       const failedCount = results.filter((r) => r.status === 'failed').length;
+      const failureReason = results.find((result) => result.status === 'failed')?.reason || 'some recipients failed';
       const finalStatus = failedCount > 0 && sentCount > 0 ? 'partial' : failedCount > 0 ? 'dead' : 'sent';
       const nextRun = records.computeNextRun(scheduled.send_at, scheduled.recurrence);
       const update = nextRun
@@ -230,12 +231,12 @@ async function drainScheduledMessages() {
               runs: Number(scheduled.runs || 0) + 1,
               attempts: 0,
               updated_at: new Date(),
-              last_error: failedCount ? 'some recipients failed' : null,
+              last_error: failedCount ? failureReason : null,
             },
             $unset: { processing_at: '' },
           }
         : {
-            $set: { status: finalStatus, sent_at: new Date(), results, runs: Number(scheduled.runs || 0) + 1, updated_at: new Date(), last_error: failedCount ? 'some recipients failed' : null },
+            $set: { status: finalStatus, sent_at: new Date(), results, runs: Number(scheduled.runs || 0) + 1, updated_at: new Date(), last_error: failedCount ? failureReason : null },
             $unset: { processing_at: '' },
           };
       await collection.updateOne({ _id: scheduled._id, status: 'processing' }, update);

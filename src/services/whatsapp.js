@@ -26,6 +26,18 @@ function shouldRetryNetworkError(err) {
   return false;
 }
 
+function failureReason(result) {
+  const failedResult = result?.results?.find((item) => !item.ok);
+  const error = failedResult?.data?.error || result?.data?.error;
+  const message = error?.message
+    || failedResult?.error
+    || result?.error
+    || failedResult?.status
+    || result?.status
+    || 'send_failed';
+  return `${error?.code ? `WhatsApp error ${error.code}: ` : ''}${message}`.slice(0, 200);
+}
+
 async function callApiRequest(payload, options = {}) {
   const { retryNetwork = false, kind = 'send' } = options;
   const outboundId = randomUUID();
@@ -259,4 +271,4 @@ async function list(to, { header, body, footer, button, title, rows }) {
   }, { retryNetwork: false, kind: 'list' });
 }
 
-module.exports = { text, template, media, buttons, list, markRead, callApi, downloadMedia, sendFollowUp };
+module.exports = { text, template, media, buttons, list, markRead, callApi, downloadMedia, sendFollowUp, failureReason };

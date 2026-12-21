@@ -57,7 +57,7 @@ npm start
 npm start
 ```
 
-The frontend runs at `http://localhost:3001` and proxies `/api/admin` to `https://dreamtheators.onrender.com`. To use a local backend instead, change the frontend `proxy` in `frontend/package.json` to `http://localhost:3000`. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
+The frontend runs at `http://localhost:3001` and proxies `/api/admin` to the local backend at `http://localhost:3000`. To use the deployed Render backend during local development, set the frontend `proxy` in `frontend/package.json` to `https://dreamtheators.onrender.com`. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
 
 The dashboard stores weekly busy periods and date exceptions in MongoDB, checks those periods before collecting appointment requests, and lets the owner review/confirm requests or resume conversations paused for human handoff. It also supports adding consent-confirmed WhatsApp contacts and sending one message to up to 25 selected contacts at a time; delivery is individual and sequential, and recipients can be removed from the send list. Only contacts explicitly marked as opted in by the dashboard can be messaged. Unblocked times are not treated as confirmed availability.
 

@@ -19,6 +19,12 @@ function normalizePhone(value) {
   return /^\d{8,15}$/.test(phone) ? phone : null;
 }
 
+function normalizeSeparatedPhone(countryCode, localNumber) {
+  if (typeof countryCode !== 'string' || typeof localNumber !== 'string') return null;
+  if (!/^\+?[1-9]\d{0,2}$/.test(countryCode.trim()) || !/^\d{10}$/.test(localNumber)) return null;
+  return `${countryCode.replace(/\D/g, '')}${localNumber}`;
+}
+
 function tokenMatches(candidate) {
   const expected = config.adminDashboardToken;
   if (!expected || typeof candidate !== 'string') return false;
@@ -77,7 +83,10 @@ router.get('/recipients', async (req, res) => {
 });
 
 router.post('/recipients', async (req, res) => {
-  const phone = normalizePhone(req.body?.phone);
+  const hasSeparatedPhone = req.body?.countryCode !== undefined || req.body?.localNumber !== undefined;
+  const phone = hasSeparatedPhone
+    ? normalizeSeparatedPhone(req.body?.countryCode, req.body?.localNumber)
+    : normalizePhone(req.body?.phone);
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
   const tags = records.normalizeTagList(req.body?.tags);
   if (!phone) return res.status(400).json({ error: 'invalid_phone' });
@@ -217,7 +226,7 @@ router.post('/send', async (req, res) => {
         } else {
           result = await whatsapp.text(contact.phone, personalized);
         }
-        results.push({ phone: contact.phone, name: contact.name, status: result.ok ? 'sent' : 'failed', reason: result.ok ? null : String(result.data?.error?.message || result.error || result.status || 'send_failed').slice(0, 200) });
+        results.push({ phone: contact.phone, name: contact.name, status: result.ok ? 'sent' : 'failed', reason: result.ok ? null : whatsapp.failureReason(result) });
       } catch (err) {
         logger.error({ err: err.name, code: err.code }, 'admin.campaign_recipient_send_failed');
         results.push({ phone: contact.phone, name: contact.name, status: 'failed', reason: err.message });
