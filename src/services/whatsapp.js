@@ -150,12 +150,23 @@ async function sendFollowUp(to, body) {
   return text(to, body || "Just checking in. Please let me know if you still need help.");
 }
 
-async function template(to, name = config.templateName) {
-  return callApi({
+async function template(to, name = config.templateName, languageCode = config.templateLang, components) {
+  const payload = {
     to,
     type: 'template',
-    template: { name, language: { code: config.templateLang } },
-  }, { retryNetwork: false, kind: 'template' });
+    template: { name, language: { code: languageCode || config.templateLang } },
+  };
+  if (Array.isArray(components) && components.length) payload.template.components = components;
+  return callApi(payload, { retryNetwork: false, kind: 'template' });
+}
+
+async function media(to, { type = 'image', link, caption = '', filename } = {}) {
+  const safeType = ['image', 'document', 'video', 'audio'].includes(type) ? type : 'image';
+  if (!link || typeof link !== 'string') return { ok: false, error: 'media_link_required' };
+  const mediaPayload = { link: String(link).trim() };
+  if (caption && safeType !== 'audio') mediaPayload.caption = ai.sanitizeOutgoingText(caption).slice(0, 1000);
+  if (filename && safeType === 'document') mediaPayload.filename = String(filename).slice(0, 255);
+  return callApi({ to, type: safeType, [safeType]: mediaPayload }, { retryNetwork: false, kind: safeType });
 }
 
 const markRead = (messageId) => callApi({ status: 'read', message_id: messageId }, { retryNetwork: false, kind: 'read' });
@@ -248,4 +259,4 @@ async function list(to, { header, body, footer, button, title, rows }) {
   }, { retryNetwork: false, kind: 'list' });
 }
 
-module.exports = { text, template, buttons, list, markRead, callApi, downloadMedia, sendFollowUp };
+module.exports = { text, template, media, buttons, list, markRead, callApi, downloadMedia, sendFollowUp };

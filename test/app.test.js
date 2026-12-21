@@ -205,13 +205,13 @@ test('dashboard contact list requires consent and sends only to selected opted-i
     const campaign = await fetch(`${base}/api/admin/send`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ recipientIds: ['15551234567'], message: 'A single message' }),
+      body: JSON.stringify({ recipientIds: ['15551234567'], message: 'A single message', confirm: true }),
     });
     assert.deepEqual(await campaign.json(), {
       total: 1,
       sent: 1,
       failed: 0,
-      results: [{ phone: '15551234567', name: '', status: 'sent' }],
+      results: [{ phone: '15551234567', name: '', status: 'sent', reason: null }],
     });
     assert.deepEqual(sent, [{ to: '15551234567', message: 'A single message' }]);
   } finally {

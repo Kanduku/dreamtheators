@@ -1136,6 +1136,13 @@ async function handleMessageInner(msg) {
     logEvent('message_in', { from: maskPhone(to), type: msg.type, hasId: Boolean(input.id), owner });
     await followup.cancel(to);
 
+    if (!owner && /^(stop|unsubscribe|cancel messages|opt out)$/i.test((input.text || '').trim())) {
+      try { await records.optOutContact(to, 'whatsapp_keyword'); } catch (err) { logger.warn({ err: err.name, code: err.code }, 'optout.persist_failed'); }
+      await safeSend(to, 'You have been opted out of campaign messages. Reply anytime if you need help.');
+      metrics.inc('messagesHandled');
+      return;
+    }
+
     await safeMarkRead(msg.id);
 
     if (!owner && (localHandoffs.has(String(to)) || await records.hasActiveHandoff(to))) {

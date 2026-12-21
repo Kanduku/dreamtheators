@@ -182,41 +182,64 @@ async function drainScheduledMessages() {
       const ids = Array.isArray(scheduled.recipient_ids) ? scheduled.recipient_ids : [];
       if (!ids.length) throw new Error('Scheduled message has no recipients');
       const contacts = await (await mongo.collection('whatsapp_contacts'))
-        .find({ _id: { $in: ids }, opted_in: true }, { projection: { _id: 1, phone: 1, name: 1 } })
+        .find({ _id: { $in: ids } }, { projection: { _id: 1, phone: 1, name: 1, opted_in: 1 } })
         .toArray();
       const contactsById = new Map(contacts.map((contact) => [String(contact._id), contact]));
       const existing = Array.isArray(scheduled.results) ? scheduled.results : [];
-      const doneIds = new Set(existing.filter((r) => r.status === 'sent' || r.status === 'skipped').map((r) => String(r.id)));
+      const doneIds = new Set(existing.filter((r) => ['sent', 'skipped', 'failed'].includes(r.status)).map((r) => String(r.id)));
       const results = existing.slice();
       for (const id of ids) {
         const key = String(id);
         if (doneIds.has(key)) continue;
         const contact = contactsById.get(key);
-        if (!contact) {
-          results.push({ id: key, status: 'skipped' });
+        if (!contact || !contact.opted_in) {
+          results.push({ id: key, phone: contact?.phone, status: 'skipped', reason: contact ? 'opted_out' : 'not_found', at: new Date() });
           doneIds.add(key);
           await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });
           continue;
         }
-        const result = await wa.text(contact.phone, scheduled.message);
-        if (!result.ok) throw Object.assign(new Error('WhatsApp scheduled message delivery failed'), { code: result.status || result.error || 'send_failed' });
-        results.push({ id: key, phone: contact.phone, status: 'sent' });
+        const personalized = records.renderTemplateMessage(scheduled.message, contact);
+        let result;
+        if (scheduled.kind === 'template' && scheduled.template?.name) {
+          result = await wa.template(contact.phone, scheduled.template.name, scheduled.template.languageCode || undefined, scheduled.template.components);
+        } else if (scheduled.kind === 'media' && scheduled.media?.link) {
+          result = await wa.media(contact.phone, { ...scheduled.media, caption: records.renderTemplateMessage(scheduled.media.caption || scheduled.message || '', contact) });
+        } else {
+          result = await wa.text(contact.phone, personalized);
+        }
+        if (!result.ok) {
+          results.push({ id: key, phone: contact.phone, status: 'failed', reason: String(result.data?.error?.message || result.error || result.status || 'send_failed').slice(0, 200), at: new Date() });
+        } else {
+          results.push({ id: key, phone: contact.phone, status: 'sent', at: new Date() });
+        }
         doneIds.add(key);
         await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });
       }
-      await collection.updateOne(
-        { _id: scheduled._id, status: 'processing' },
-        {
-          $set: {
-            status: 'sent',
-            sent_at: new Date(),
-            results,
-            updated_at: new Date(),
-          },
-          $unset: { processing_at: '' },
-        },
-      );
-      logger.info({ id: scheduled._id, sent: results.filter((r) => r.status === 'sent').length }, 'scheduled_message.sent');
+      const sentCount = results.filter((r) => r.status === 'sent').length;
+      const failedCount = results.filter((r) => r.status === 'failed').length;
+      const finalStatus = failedCount > 0 && sentCount > 0 ? 'partial' : failedCount > 0 ? 'dead' : 'sent';
+      const nextRun = records.computeNextRun(scheduled.send_at, scheduled.recurrence);
+      const update = nextRun
+        ? {
+            $set: {
+              status: 'pending',
+              send_at: nextRun,
+              last_sent_at: new Date(),
+              last_results: results,
+              results: [],
+              runs: Number(scheduled.runs || 0) + 1,
+              attempts: 0,
+              updated_at: new Date(),
+              last_error: failedCount ? 'some recipients failed' : null,
+            },
+            $unset: { processing_at: '' },
+          }
+        : {
+            $set: { status: finalStatus, sent_at: new Date(), results, runs: Number(scheduled.runs || 0) + 1, updated_at: new Date(), last_error: failedCount ? 'some recipients failed' : null },
+            $unset: { processing_at: '' },
+          };
+      await collection.updateOne({ _id: scheduled._id, status: 'processing' }, update);
+      logger.info({ id: scheduled._id, sent: sentCount, failed: failedCount, recurring: Boolean(nextRun) }, 'scheduled_message.sent');
     } catch (err) {
       const attempts = Number(scheduled.attempts || 0) + 1;
       const dead = attempts >= MAX_SCHEDULED_ATTEMPTS;

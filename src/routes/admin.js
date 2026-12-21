@@ -7,6 +7,7 @@ const availability = require('../services/availability');
 const bot = require('../services/bot');
 const whatsapp = require('../services/whatsapp');
 const { logger } = require('../utils/logger');
+const { redactSensitiveText } = require('../utils/privacy');
 
 const router = express.Router();
 const MAX_CAMPAIGN_RECIPIENTS = 25;
@@ -56,12 +57,17 @@ router.put('/schedule', async (req, res) => {
   }
 });
 
-router.get('/recipients', async (_req, res) => {
+router.get('/recipients', async (req, res) => {
   try {
+    const tag = typeof req.query.tag === 'string' ? req.query.tag.trim().toLowerCase() : '';
+    const optedInOnly = req.query.optedInOnly !== 'false';
+    const filter = {};
+    if (optedInOnly) filter.opted_in = true;
+    if (tag) filter.tags = tag;
     const recipients = await (await mongo.collection('whatsapp_contacts'))
-      .find({ opted_in: true }, { projection: { _id: 1, phone: 1, name: 1, created_at: 1 } })
+      .find(filter, { projection: { _id: 1, phone: 1, name: 1, tags: 1, opted_in: 1, created_at: 1, consent_at: 1, consent_source: 1, opted_out_at: 1 } })
       .sort({ created_at: -1 })
-      .limit(200)
+      .limit(1000)
       .toArray();
     return res.json(recipients);
   } catch (err) {
@@ -73,23 +79,83 @@ router.get('/recipients', async (_req, res) => {
 router.post('/recipients', async (req, res) => {
   const phone = normalizePhone(req.body?.phone);
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+  const tags = records.normalizeTagList(req.body?.tags);
   if (!phone) return res.status(400).json({ error: 'invalid_phone' });
   if (req.body?.consent !== true) return res.status(400).json({ error: 'consent_required' });
 
   try {
     const now = new Date();
-    await (await mongo.collection('whatsapp_contacts')).updateOne(
+    const collection = await mongo.collection('whatsapp_contacts');
+    const existing = typeof collection.findOne === 'function' ? await collection.findOne({ phone }) : null;
+    await collection.updateOne(
       { phone },
       {
-        $set: { phone, name, opted_in: true, consent_at: now, consent_source: 'owner_dashboard', updated_at: now },
+        $set: { phone, name: name || existing?.name || '', tags, opted_in: true, consent_at: now, consent_source: 'owner_dashboard', opted_out_at: null, opt_out_source: null, updated_at: now },
         $setOnInsert: { _id: phone, created_at: now },
       },
       { upsert: true },
     );
-    return res.status(201).json({ _id: phone, phone, name, opted_in: true, created_at: now });
+    await records.logAudit('contact_added', { phone, name, tags });
+    return res.status(201).json({ _id: phone, phone, name: name || existing?.name || '', tags, opted_in: true, created_at: existing?.created_at || now });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.recipient_create_failed');
     return res.status(503).json({ error: 'recipient_save_failed' });
+  }
+});
+
+router.post('/recipients/import', async (req, res) => {
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  if (!rows.length || rows.length > 1000) return res.status(400).json({ error: 'invalid_import_rows' });
+  let imported = 0;
+  let skipped = 0;
+  try {
+    const collection = await mongo.collection('whatsapp_contacts');
+    for (const row of rows) {
+      const phone = normalizePhone(row?.phone);
+      const consent = row?.consent === true || String(row?.consent || '').toLowerCase() === 'true' || String(row?.consent || '') === '1';
+      if (!phone || !consent) { skipped += 1; continue; }
+      const existing = typeof collection.findOne === 'function' ? await collection.findOne({ phone }) : null;
+      const now = new Date();
+      await collection.updateOne(
+        { phone },
+        {
+          $set: {
+            phone,
+            name: (typeof row?.name === 'string' ? row.name.trim().slice(0, 80) : '') || existing?.name || '',
+            tags: records.normalizeTagList(row?.tags),
+            opted_in: true,
+            consent_at: now,
+            consent_source: 'csv_import',
+            opted_out_at: null,
+            opt_out_source: null,
+            updated_at: now,
+          },
+          $setOnInsert: { _id: phone, created_at: now },
+        },
+        { upsert: true },
+      );
+      imported += 1;
+    }
+    await records.logAudit('contacts_imported', { imported, skipped });
+    return res.json({ imported, skipped });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.recipient_import_failed');
+    return res.status(503).json({ error: 'recipient_import_failed' });
+  }
+});
+
+router.get('/recipients/export', async (_req, res) => {
+  try {
+    const recipients = await (await mongo.collection('whatsapp_contacts')).find({}).sort({ created_at: -1 }).limit(5000).toArray();
+    const header = ['phone', 'name', 'tags', 'opted_in', 'consent_at', 'consent_source', 'opted_out_at'];
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = [header.join(',')].concat(recipients.map((r) => [r.phone, r.name || '', (r.tags || []).join('|'), r.opted_in ? 'true' : 'false', r.consent_at ? new Date(r.consent_at).toISOString() : '', r.consent_source || '', r.opted_out_at ? new Date(r.opted_out_at).toISOString() : ''].map(esc).join(',')));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="contacts.csv"');
+    return res.send(rows.join('\n'));
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.recipients_export_failed');
+    return res.status(503).json({ error: 'recipients_export_failed' });
   }
 });
 
@@ -110,7 +176,8 @@ router.delete('/recipients/:id', async (req, res) => {
 });
 
 router.post('/send', async (req, res) => {
-  const { recipientIds, message } = req.body || {};
+  const { recipientIds, message, kind = 'text', media, template, confirm } = req.body || {};
+  if (confirm !== true) return res.status(400).json({ error: 'confirmation_required' });
   if (!Array.isArray(recipientIds) || recipientIds.length === 0 || recipientIds.length > MAX_CAMPAIGN_RECIPIENTS) {
     return res.status(400).json({ error: 'invalid_recipient_count', maxRecipients: MAX_CAMPAIGN_RECIPIENTS });
   }
@@ -118,8 +185,16 @@ router.post('/send', async (req, res) => {
   if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
     return res.status(400).json({ error: 'invalid_recipients' });
   }
-  if (typeof message !== 'string' || !message.trim() || message.trim().length > MAX_CAMPAIGN_MESSAGE_LENGTH) {
+  const safeKind = ['text', 'media', 'template'].includes(String(kind)) ? String(kind) : 'text';
+  const text = typeof message === 'string' ? message.trim() : '';
+  if (safeKind === 'text' && (!text || text.length > MAX_CAMPAIGN_MESSAGE_LENGTH)) {
     return res.status(400).json({ error: 'invalid_message', maxLength: MAX_CAMPAIGN_MESSAGE_LENGTH });
+  }
+  if (safeKind === 'media' && (!media || typeof media.link !== 'string' || !/^https?:\/\//i.test(media.link))) {
+    return res.status(400).json({ error: 'invalid_media' });
+  }
+  if (safeKind === 'template' && (!template || typeof template.name !== 'string' || !template.name.trim())) {
+    return res.status(400).json({ error: 'invalid_template' });
   }
 
   try {
@@ -133,15 +208,25 @@ router.post('/send', async (req, res) => {
     for (const id of ids) {
       const contact = contactsById.get(id);
       try {
-        const result = await whatsapp.text(contact.phone, message.trim());
-        results.push({ phone: contact.phone, name: contact.name, status: result.ok ? 'sent' : 'failed' });
+        const personalized = records.renderTemplateMessage(text, contact);
+        let result;
+        if (safeKind === 'template') {
+          result = await whatsapp.template(contact.phone, template.name.trim(), template.languageCode || undefined, Array.isArray(template.components) ? template.components : undefined);
+        } else if (safeKind === 'media') {
+          result = await whatsapp.media(contact.phone, { type: media.type || 'image', link: media.link, caption: records.renderTemplateMessage(media.caption || text, contact), filename: media.filename });
+        } else {
+          result = await whatsapp.text(contact.phone, personalized);
+        }
+        results.push({ phone: contact.phone, name: contact.name, status: result.ok ? 'sent' : 'failed', reason: result.ok ? null : String(result.data?.error?.message || result.error || result.status || 'send_failed').slice(0, 200) });
       } catch (err) {
         logger.error({ err: err.name, code: err.code }, 'admin.campaign_recipient_send_failed');
-        results.push({ phone: contact.phone, name: contact.name, status: 'failed' });
+        results.push({ phone: contact.phone, name: contact.name, status: 'failed', reason: err.message });
       }
+      if (ids.length > 1) await new Promise((resolve) => setTimeout(resolve, 250));
     }
 
     const sent = results.filter((result) => result.status === 'sent').length;
+    await records.logAudit('campaign_sent', { kind: safeKind, total: results.length, sent, failed: results.length - sent });
     return res.json({ total: results.length, sent, failed: results.length - sent, results });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.campaign_send_failed');
@@ -218,7 +303,7 @@ router.post('/handoffs/:phone/resume', async (req, res) => {
 
 router.get('/scheduled-messages', async (_req, res) => {
   try {
-    return res.json(await records.listScheduledMessages('', 50));
+    return res.json(await records.listScheduledMessages('', 100));
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.scheduled_messages_read_failed');
     return res.status(503).json({ error: 'scheduled_messages_unavailable' });
@@ -226,7 +311,8 @@ router.get('/scheduled-messages', async (_req, res) => {
 });
 
 router.post('/scheduled-messages', async (req, res) => {
-  const { recipientIds, message, sendAt } = req.body || {};
+  const { recipientIds, message, sendAt, name, templateName, kind = 'text', media, template, recurrence, timezone, confirm } = req.body || {};
+  if (confirm !== true) return res.status(400).json({ error: 'confirmation_required' });
   if (!Array.isArray(recipientIds) || recipientIds.length === 0 || recipientIds.length > MAX_CAMPAIGN_RECIPIENTS) {
     return res.status(400).json({ error: 'invalid_recipient_count', maxRecipients: MAX_CAMPAIGN_RECIPIENTS });
   }
@@ -234,8 +320,16 @@ router.post('/scheduled-messages', async (req, res) => {
   if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
     return res.status(400).json({ error: 'invalid_recipients' });
   }
-  if (typeof message !== 'string' || !message.trim() || message.trim().length > MAX_CAMPAIGN_MESSAGE_LENGTH) {
+  const safeKind = ['text', 'media', 'template'].includes(String(kind)) ? String(kind) : 'text';
+  const text = typeof message === 'string' ? message.trim() : '';
+  if (safeKind === 'text' && (!text || text.length > MAX_CAMPAIGN_MESSAGE_LENGTH)) {
     return res.status(400).json({ error: 'invalid_message', maxLength: MAX_CAMPAIGN_MESSAGE_LENGTH });
+  }
+  if (safeKind === 'media' && (!media || typeof media.link !== 'string' || !/^https?:\/\//i.test(media.link))) {
+    return res.status(400).json({ error: 'invalid_media' });
+  }
+  if (safeKind === 'template' && (!template || typeof template.name !== 'string' || !template.name.trim())) {
+    return res.status(400).json({ error: 'invalid_template' });
   }
   const sendAtDate = new Date(sendAt);
   if (!Number.isFinite(sendAtDate.getTime()) || sendAtDate.getTime() <= Date.now()) {
@@ -249,13 +343,21 @@ router.post('/scheduled-messages', async (req, res) => {
     const scheduled = await records.createScheduledMessage({
       ownerPhone: config.ownerPhone || 'owner',
       recipientIds: ids,
-      message: message.trim(),
+      message: text,
       sendAt: sendAtDate,
+      name,
+      templateName,
+      kind: safeKind,
+      media,
+      template,
+      recurrence,
+      timezone: timezone || (await availability.getSchedule()).timezone,
     });
+    await records.logAudit('scheduled_message_created', { id: scheduled._id, sendAt: scheduled.send_at, recipients: ids.length, recurrence: scheduled.recurrence?.kind || 'none', kind: safeKind });
     return res.status(201).json(scheduled);
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.scheduled_message_create_failed');
-    return res.status(503).json({ error: 'scheduled_message_save_failed' });
+    return res.status(503).json({ error: 'scheduled_message_save_failed', message: err.message });
   }
 });
 
@@ -263,11 +365,111 @@ router.delete('/scheduled-messages/:id', async (req, res) => {
   try {
     const cancelled = await records.cancelScheduledMessage('', req.params.id);
     if (!cancelled) return res.status(404).json({ error: 'scheduled_message_not_found' });
+    await records.logAudit('scheduled_message_cancelled', { id: req.params.id });
     return res.json({ ok: true });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.scheduled_message_cancel_failed');
     return res.status(503).json({ error: 'scheduled_message_cancel_failed' });
   }
+});
+
+router.post('/scheduled-messages/:id/pause', async (req, res) => {
+  try {
+    const ok = await records.pauseScheduledMessage('', req.params.id);
+    if (!ok) return res.status(404).json({ error: 'scheduled_message_not_found' });
+    await records.logAudit('scheduled_message_paused', { id: req.params.id });
+    return res.json({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.scheduled_message_pause_failed');
+    return res.status(503).json({ error: 'scheduled_message_pause_failed' });
+  }
+});
+
+router.post('/scheduled-messages/:id/resume', async (req, res) => {
+  try {
+    const ok = await records.resumeScheduledMessage('', req.params.id);
+    if (!ok) return res.status(404).json({ error: 'scheduled_message_not_found' });
+    await records.logAudit('scheduled_message_resumed', { id: req.params.id });
+    return res.json({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.scheduled_message_resume_failed');
+    return res.status(503).json({ error: 'scheduled_message_resume_failed' });
+  }
+});
+
+router.post('/scheduled-messages/:id/retry-failed', async (req, res) => {
+  try {
+    const updated = await records.retryFailedScheduledMessage('', req.params.id);
+    if (!updated) return res.status(404).json({ error: 'scheduled_message_not_found' });
+    await records.logAudit('scheduled_message_retry_failed', { id: req.params.id });
+    return res.json(updated.value || updated);
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.scheduled_message_retry_failed');
+    return res.status(503).json({ error: 'scheduled_message_retry_failed' });
+  }
+});
+
+router.get('/scheduled-messages/export', async (_req, res) => {
+  try {
+    const items = await records.listScheduledMessages('', 500);
+    const header = ['id', 'name', 'kind', 'status', 'send_at', 'recurrence', 'recipients', 'sent', 'failed', 'skipped', 'last_error'];
+    const esc = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+    const rows = [header.join(',')].concat(items.map((item) => {
+      const results = Array.isArray(item.results) ? item.results : [];
+      return [
+        item._id,
+        item.name || '',
+        item.kind || 'text',
+        item.status || '',
+        item.send_at ? new Date(item.send_at).toISOString() : '',
+        item.recurrence?.kind || 'none',
+        (item.recipient_ids || []).length,
+        results.filter((r) => r.status === 'sent').length,
+        results.filter((r) => r.status === 'failed').length,
+        results.filter((r) => r.status === 'skipped').length,
+        item.last_error || '',
+      ].map(esc).join(',');
+    }));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="scheduled-messages.csv"');
+    return res.send(rows.join('\n'));
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.scheduled_messages_export_failed');
+    return res.status(503).json({ error: 'scheduled_messages_export_failed' });
+  }
+});
+
+router.get('/templates', async (_req, res) => {
+  try { return res.json(await records.listMessageTemplates(200)); }
+  catch (err) { logger.error({ err: err.name, code: err.code }, 'admin.templates_read_failed'); return res.status(503).json({ error: 'templates_unavailable' }); }
+});
+
+router.post('/templates', async (req, res) => {
+  try {
+    const template = await records.saveMessageTemplate({ name: req.body?.name, message: req.body?.message });
+    await records.logAudit('template_saved', { id: template._id, name: template.name });
+    return res.status(201).json(template);
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.template_save_failed');
+    return res.status(400).json({ error: 'template_save_failed', message: err.message });
+  }
+});
+
+router.delete('/templates/:id', async (req, res) => {
+  try {
+    const ok = await records.deleteMessageTemplate(req.params.id);
+    if (!ok) return res.status(404).json({ error: 'template_not_found' });
+    await records.logAudit('template_deleted', { id: req.params.id });
+    return res.json({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.template_delete_failed');
+    return res.status(503).json({ error: 'template_delete_failed' });
+  }
+});
+
+router.get('/audit-logs', async (_req, res) => {
+  try { return res.json(await records.listAuditLogs(100)); }
+  catch (err) { logger.error({ err: err.name, code: err.code }, 'admin.audit_logs_read_failed'); return res.status(503).json({ error: 'audit_logs_unavailable' }); }
 });
 
 router.post('/preview', async (req, res) => {

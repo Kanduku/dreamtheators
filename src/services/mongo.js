@@ -6,7 +6,7 @@ const COLLECTIONS = new Set([
   'unanswered_questions', 'approved_knowledge', 'reply_feedback',
   'sender_locks', 'webhook_sequences', 'saved_items', 'user_preferences',
   'conversation_messages', 'orders', 'bookings', 'human_handoffs', 'admin_expenses', 'admin_reminders',
-  'owner_schedule', 'whatsapp_contacts',
+  'owner_schedule', 'whatsapp_contacts', 'scheduled_messages', 'audit_logs', 'message_templates',
 ]);
 let client = null;
 let database = null;
@@ -92,6 +92,11 @@ async function connect() {
         nextDatabase.collection('admin_reminders').createIndex({ status: 1, due_at: 1 }),
         nextDatabase.collection('admin_reminders').createIndex({ owner_phone: 1, due_at: 1, status: 1 }),
         nextDatabase.collection('whatsapp_contacts').createIndex({ phone: 1 }, { unique: true }),
+        nextDatabase.collection('whatsapp_contacts').createIndex({ opted_in: 1, created_at: -1 }),
+        nextDatabase.collection('scheduled_messages').createIndex({ status: 1, send_at: 1 }),
+        nextDatabase.collection('scheduled_messages').createIndex({ owner_phone: 1, send_at: -1 }),
+        nextDatabase.collection('audit_logs').createIndex({ created_at: -1 }),
+        nextDatabase.collection('message_templates').createIndex({ name: 1 }, { unique: true }),
       ]);
       await nextDatabase.command({ ping: 1 });
       client = nextClient;
