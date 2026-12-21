@@ -1,4 +1,5 @@
 const express = require('express');
+const { randomUUID } = require('crypto');
 const config = require('../config');
 const db = require('../services/db');
 const { validateWebhookPayload, validateIncomingMessage } = require('../utils/validate');
@@ -31,41 +32,65 @@ function rateLimited(req) {
 // In production, dedupe keys are shared and durable in MongoDB.
 const SEEN_TTL = 5 * 60 * 1000;
 const seen = new Map();
+const claimKey = (id) => `webhook:${String(id)}`;
 
-async function isDuplicate(id) {
-  if (!id) return false;
-  const now = Date.now();
-  if (mongo.isEnabled()) {
-    const record = await (await mongo.collection('dedupe_keys')).findOne({ _id: id, expiresAt: { $gt: new Date(now) } });
-    return Boolean(record);
-  }
-  if (db.getMode() === 'sqlite') {
-    return Boolean(db.kvGet('dedupe', id));
-  }
-  if (seen.size > 5000) {
-    for (const [key, expires] of seen) if (expires < now) seen.delete(key);
-  }
-  const expires = seen.get(id);
-  return Boolean(expires && expires > now);
+function cleanupSeen(now = Date.now()) {
+  if (seen.size <= 5000) return;
+  for (const [key, value] of seen) if (value.expiresAt <= now) seen.delete(key);
 }
 
-async function rememberMessage(id) {
-  if (!id) return;
+// Atomically claim the webhook ID before enqueueing so concurrent Meta retries cannot both enqueue.
+async function claimMessage(id) {
+  if (!id) return { ok: true, token: null };
+  const key = claimKey(id);
+  const token = randomUUID();
   const now = Date.now();
+  const expiresAt = new Date(now + SEEN_TTL);
+
   if (mongo.isEnabled()) {
-    await (await mongo.collection('dedupe_keys')).updateOne(
-      { _id: id },
-      { $set: { created_at: new Date(now), expiresAt: new Date(now + SEEN_TTL) } },
-      { upsert: true },
-    );
-    return;
+    try {
+      const result = await (await mongo.collection('dedupe_keys')).updateOne(
+        { _id: key, $or: [{ expiresAt: { $lte: new Date(now) } }, { expiresAt: { $exists: false } }] },
+        { $set: { expiresAt, token, kind: 'webhook_claim', updated_at: new Date(now) }, $setOnInsert: { created_at: new Date(now) } },
+        { upsert: true },
+      );
+      if (result.upsertedCount || result.modifiedCount || result.matchedCount) return { ok: true, token };
+      return { ok: false, token: null };
+    } catch (err) {
+      if (err.code === 11000) return { ok: false, token: null };
+      logger.warn({ err: err.name, code: err.code }, 'webhook.claim_local_fallback');
+    }
   }
+
   if (db.getMode() === 'sqlite') {
-    db.kvSet('dedupe', id, { at: now }, SEEN_TTL);
-    return;
+    return { ok: db.kvClaim('dedupe', key, { token }, SEEN_TTL), token };
   }
-  seen.set(id, now + SEEN_TTL);
+
+  cleanupSeen(now);
+  const existing = seen.get(key);
+  if (existing && existing.expiresAt > now) return { ok: false, token: null };
+  seen.set(key, { token, expiresAt: now + SEEN_TTL });
+  return { ok: true, token };
 }
+
+async function releaseMessage(id, token) {
+  if (!id || !token) return;
+  const key = claimKey(id);
+  // Clear local fallbacks too: Mongo may have been unavailable when the claim was made.
+  if (seen.get(key)?.token === token) seen.delete(key);
+  if (db.getMode() === 'sqlite' && db.kvGet('dedupe', key)?.token === token) {
+    db.kvDelete('dedupe', key);
+  }
+  if (mongo.isEnabled()) {
+    try {
+      await (await mongo.collection('dedupe_keys')).deleteOne({ _id: key, token });
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'webhook.claim_release_failed');
+    }
+  }
+}
+
+router._test = { clearSeen: () => seen.clear() };
 
 // 1) Verification handshake
 router.get('/', (req, res) => {
@@ -127,14 +152,19 @@ router.post('/', async (req, res) => {
             logger.warn({ id: msg?.id, errors: messageCheck.errors }, 'webhook.invalid_message');
             return res.sendStatus(400);
           }
-          if (await isDuplicate(msg.id)) continue;
+          const claim = await claimMessage(msg.id);
+          if (!claim.ok) {
+            metrics.inc('duplicateMessagesSkipped');
+            logger.info({ id: msg.id }, 'webhook.duplicate_skipped');
+            continue;
+          }
           const enqueued = await queue.enqueueWhatsAppMessage(msg);
           if (!enqueued) {
-            // Last resort: do not ACK as safely queued.
+            // Allow Meta's retry to enqueue instead of burning the claim.
+            await releaseMessage(msg.id, claim.token);
             logger.error({ id: msg.id }, 'webhook.enqueue_failed');
             return res.status(503).json({ error: 'queue_unavailable' });
           }
-          await rememberMessage(msg.id);
           metrics.inc('messagesIn');
         }
       }

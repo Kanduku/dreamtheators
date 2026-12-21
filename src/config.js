@@ -1,4 +1,5 @@
 require('dotenv').config();
+const os = require('os');
 const { validateEnv } = require('./utils/validate');
 
 const raw = process.env;
@@ -18,6 +19,7 @@ const normalizePhone = (value) => {
 const config = {
   version: require('../package.json').version,
   port: Number(raw.PORT) || 3000,
+  responderId: String(raw.RESPONDER_ID || raw.SERVICE_INSTANCE_ID || raw.RENDER_INSTANCE_ID || `${os.hostname()}:${process.pid}`).trim(),
   verifyToken: String(raw.VERIFY_TOKEN || '').trim(),
   whatsappToken: String(raw.WHATSAPP_TOKEN || '').trim(),
   phoneNumberId: String(raw.PHONE_NUMBER_ID || '').trim(),

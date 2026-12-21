@@ -27,6 +27,12 @@ function tmpDir() {
 let orig = {};
 let calls = [];
 let dataDir;
+let messageCounter = 0;
+
+function autoMessageId(prefix) {
+  messageCounter += 1;
+  return `${prefix}.${messageCounter}`;
+}
 
 beforeEach(() => {
   dataDir = tmpDir();
@@ -43,7 +49,9 @@ beforeEach(() => {
   calls = [];
   bot._test.clearRateLimits();
   bot._test.clearLocalState();
+  bot._test.clearReplyClaims();
   bot._test.setRateLimitEnabled(false);
+  sessions._test.clearAll();
   ai._test.clearHistory(USER);
 
   orig.text = wa.text;
@@ -75,10 +83,10 @@ afterEach(() => {
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
-function msg(from, body, id = 'wamid.1') {
+function msg(from, body, id = autoMessageId('wamid.auto.text')) {
   return { from, id, type: 'text', text: { body } };
 }
-function interactive(from, replyId, title, id = 'wamid.i') {
+function interactive(from, replyId, title, id = autoMessageId('wamid.auto.interactive')) {
   return { from, id, type: 'interactive', interactive: { list_reply: { id: replyId, title } } };
 }
 
@@ -391,8 +399,8 @@ test('image messages are analyzed and returned with uncertainty preserved', asyn
 test('human handoff pauses subsequent automated replies', async () => {
   await bot.handleMessage(msg(USER, 'I need a human', 'wamid.handoff1'));
   const firstReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(firstReply.body, /owner needs to respond directly/i);
-  assert.match(firstReply.body, /automated replies are paused/i);
+  assert.match(firstReply.body, /flagged this as urgent.*paused automated replies/i);
+  assert.match(firstReply.body, /owner will take it from here/i);
   assert.ok(calls.some((call) => call.type === 'text' && call.to === config.ownerPhone && /Urgent \/ human request/.test(call.body)));
   const repliesBefore = calls.filter((call) => call.type === 'text' && call.to === USER).length;
 
@@ -500,7 +508,7 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
 test('greetings, capability questions, and name questions get distinct direct replies without AI', async () => {
   const inputs = [
     { text: 'Hi', id: 'wamid.direct1', pattern: /Hi! How can I help\?/i },
-    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /answer questions about the owner's work and contact details/i },
+    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /answer questions about the owner's work, projects, and contact details/i },
     { text: 'Name', id: 'wamid.direct3', pattern: /help on behalf of the owner/i },
   ];
 
@@ -518,11 +526,11 @@ test('greetings, capability questions, and name questions get distinct direct re
 
 test('common typo, location, conversation, and availability questions get grounded direct answers', async () => {
   const inputs = [
-    { text: 'What ca you do for me?', pattern: /answer questions about the owner's work and contact details/i },
-    { text: 'What doyou do?', pattern: /answer questions about the owner's work and contact details/i },
+    { text: 'What ca you do for me?', pattern: /answer questions about the owner's work, projects, and contact details/i },
+    { text: 'What doyou do?', pattern: /answer questions about the owner's work, projects, and contact details/i },
     { text: 'Where are you?', pattern: /listed location is India; no city is specified/i },
     { text: 'I want to talk with you', pattern: /what would you like to talk about/i },
-    { text: 'Which time are you available?', pattern: /don’t have confirmed personal availability/i },
+    { text: 'Which time are you available?', pattern: /preferred date and time.*owner must confirm/i },
   ];
   for (const [index, input] of inputs.entries()) {
     await bot.handleMessage(msg(USER, input.text, `wamid.common-${index}`));
@@ -759,5 +767,164 @@ test('button send failure falls back to text', async () => {
   await bot.handleMessage(msg(USER, 'Hello there!', 'wamid.bf4')); // confirm prompt falls back
   const fallback = calls.find((c) => c.type === 'text' && c.to === USER && /Reply with .?yes/i.test(c.body));
   assert.ok(fallback);
+});
+
+test('valid text messages never trigger the unsupported-media fallback', async () => {
+  const texts = ['Hi', 'When are you available', 'What do u do', 'Urgent', 'Hellooooooo'];
+  for (const [index, text] of texts.entries()) {
+    const from = String(Number(USER) + index);
+    await bot.handleMessage(msg(from, text, `wamid.valid-text-${index}`));
+    assert.ok(
+      calls.some((call) => call.to === from && ['text', 'list', 'buttons'].includes(call.type)),
+      `no reply for: ${text}`,
+    );
+  }
+  assert.ok(!calls.some((call) => /I can only read text or voice notes/i.test(call.body)));
+});
+
+test('messages with a text body but missing or odd type are handled as text', async () => {
+  const messages = [
+    { from: USER, id: 'wamid.no-type', text: { body: 'Hi' } },
+    { from: USER, id: 'wamid.odd-type', type: 'unknown', text: { body: 'What do u do' } },
+  ];
+  for (const message of messages) {
+    const parsed = bot.parseInput(message);
+    assert.equal(parsed.type, 'text');
+    assert.equal(parsed.unsupported, undefined);
+    await bot.handleMessage(message);
+  }
+  assert.ok(!calls.some((call) => /I can only read text or voice notes/i.test(call.body)));
+  assert.ok(calls.some((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type)));
+});
+
+test('quoted reply text is included instead of being treated as unsupported', async () => {
+  const message = {
+    from: USER,
+    id: 'wamid.quoted-text',
+    type: 'text',
+    text: { body: 'Yes' },
+    context: { quoted: { body: 'Which service is this for?' } },
+  };
+  const parsed = bot.parseInput(message);
+  assert.match(parsed.text, /Which service is this for\?/);
+  assert.match(parsed.text, /Yes/);
+
+  await bot.handleMessage(message);
+  assert.ok(!calls.some((call) => /I can only read text or voice notes/i.test(call.body)));
+  assert.ok(calls.some((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type)));
+});
+
+test('forwarded promotional spam is ignored and the owner is notified once', async () => {
+  const promo = {
+    from: USER,
+    id: 'wamid.promo-spam',
+    type: 'text',
+    text: { body: 'Follow-up of your recent session? AstroLokal special offer: onelink.me/abc123 Unsubscribe' },
+    context: { forwarded: true },
+  };
+
+  await bot.handleMessage(promo);
+  await bot.handleMessage(promo);
+
+  const replies = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type));
+  assert.equal(replies.length, 0);
+  const notices = calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone && /Ignored message/.test(call.body));
+  assert.equal(notices.length, 1);
+  assert.ok(!calls.some((call) => /I can only read text or voice notes/i.test(call.body)));
+});
+
+test('unsupported message types get no customer reply and produce an owner notice', async () => {
+  const unsupported = [
+    { from: USER, id: 'wamid.reaction', type: 'reaction', reaction: { emoji: '❤️' } },
+    { from: USER, id: 'wamid.sticker', type: 'sticker', sticker: { id: 'sticker-1' } },
+    { from: USER, id: 'wamid.location', type: 'location', location: { latitude: 0, longitude: 0 } },
+    { from: USER, id: 'wamid.system', type: 'system', system: {} },
+  ];
+  for (const message of unsupported) await bot.handleMessage(message);
+
+  const replies = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type));
+  assert.equal(replies.length, 0);
+  assert.ok(!calls.some((call) => /I can only read text or voice notes/i.test(call.body)));
+  assert.ok(calls.some((call) => call.type === 'text' && call.to === config.ownerPhone && /Ignored message/.test(call.body)));
+});
+
+test('a repeated WhatsApp message id produces only one automated reply', async () => {
+  await bot.handleMessage(msg(USER, 'Hi', 'wamid.duplicate-id'));
+  await bot.handleMessage(msg(USER, 'Hi', 'wamid.duplicate-id'));
+
+  const replies = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type));
+  assert.equal(replies.length, 1);
+});
+
+test('sticky handoff pauses valid, promo, and unsupported messages', async () => {
+  await bot.handleMessage(msg(USER, 'I need a human', 'wamid.sticky-handoff'));
+  const repliesBefore = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type)).length;
+
+  await bot.handleMessage(msg(USER, 'Hi', 'wamid.sticky-valid'));
+  await bot.handleMessage(msg(USER, 'onelink.me/abc limited time offer unsubscribe', 'wamid.sticky-promo'));
+  await bot.handleMessage({ from: USER, id: 'wamid.sticky-reaction', type: 'reaction', reaction: { emoji: '👍' } });
+
+  const repliesAfter = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type)).length;
+  assert.equal(repliesAfter, repliesBefore);
+});
+
+test('exact logged sequence gets one intended response per message', async () => {
+  const promo = {
+    from: USER,
+    id: 'wamid.log-promo',
+    type: 'text',
+    text: { body: 'Follow-up of your recent session? AstroLokal special offer: onelink.me/abc123 Unsubscribe' },
+    context: { forwarded: true },
+  };
+  const hi = msg(USER, 'Hi', 'wamid.log-hi');
+
+  await bot.handleMessage(promo);
+  await bot.handleMessage(promo);
+  await bot.handleMessage(hi);
+  await bot.handleMessage(hi); // exact webhook retry replay
+  await bot.handleMessage(msg(USER, 'What do you do?', 'wamid.log-work'));
+  await bot.handleMessage(msg(USER, 'When are you available?', 'wamid.log-availability'));
+  await bot.handleMessage(msg(USER, 'Urgent', 'wamid.log-urgent'));
+  await bot.handleMessage(msg(USER, 'Hi', 'wamid.log-after-handoff'));
+
+  const replyBody = (call) => call.body || call.opts?.body || '';
+  const replies = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type));
+  assert.equal(replies.length, 4);
+  assert.match(replyBody(replies[0]), /Hi!/);
+  assert.match(replyBody(replies[1]), /owner's work, projects, and contact details/i);
+  assert.match(replyBody(replies[2]), /preferred date and time.*owner must confirm/i);
+  assert.match(replyBody(replies[3]), /flagged this as urgent.*paused automated replies/i);
+
+  const ownerNotices = calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone);
+  assert.equal(ownerNotices.filter((call) => /Ignored message/.test(call.body)).length, 1);
+  assert.equal(ownerNotices.filter((call) => /Urgent \/ human request/.test(call.body)).length, 1);
+  assert.ok(!calls.some((call) => /I can only read text or voice notes/i.test(replyBody(call))));
+});
+
+test('a failed reply releases the claim so the queue retry can respond', async () => {
+  const message = msg(USER, 'Hi', 'wamid.claim-release');
+  const successText = wa.text;
+  wa.text = async () => {
+    throw Object.assign(new Error('send failed'), { name: 'WhatsAppDeliveryError' });
+  };
+  try {
+    await assert.rejects(() => bot.handleMessage(message));
+  } finally {
+    wa.text = successText;
+  }
+
+  await bot.handleMessage(message);
+  assert.ok(calls.some((call) => call.type === 'text' && call.to === USER && /Hi!/.test(call.body)));
+});
+
+test('opt-out commands still work when a promo is quoted or forwarded', async () => {
+  await bot.handleMessage({
+    from: USER,
+    id: 'wamid.optout-quoted',
+    type: 'text',
+    text: { body: 'STOP' },
+    context: { forwarded: true, quoted_text: 'AstroLokal special offer: onelink.me/abc123' },
+  });
+  assert.ok(calls.some((call) => call.type === 'text' && call.to === USER && /opted out of campaign messages/i.test(call.body)));
 });
 });

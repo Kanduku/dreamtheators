@@ -10,6 +10,8 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { createApp } = require('../src/app');
+const webhook = require('../src/routes/webhook');
+const queue = require('../src/services/queue');
 const C = require('../src/data/content');
 const bot = require('../src/services/bot');
 const { keywordIntent } = bot;
@@ -239,6 +241,38 @@ test('POST /webhook accepts valid signature', async () => {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': sign(body) }, body,
   });
   assert.equal(r.status, 200);
+});
+
+test('POST /webhook replays the same WhatsApp message ID only once', async () => {
+  const previous = queue.enqueueWhatsAppMessage;
+  const enqueued = [];
+  queue.enqueueWhatsAppMessage = async (message) => { enqueued.push(message.id); return true; };
+  webhook._test.clearSeen();
+
+  const id = `wamid.replay-${Date.now()}`;
+  const body = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-1',
+      changes: [{
+        field: 'messages',
+        value: {
+          messages: [{ from: '911234567890', id, type: 'text', text: { body: 'Hi' } }],
+        },
+      }],
+    }],
+  });
+  const headers = { 'Content-Type': 'application/json', 'x-hub-signature-256': sign(body) };
+
+  try {
+    const first = await fetch(`${base}/webhook`, { method: 'POST', headers, body });
+    const replay = await fetch(`${base}/webhook`, { method: 'POST', headers, body });
+    assert.equal(first.status, 200);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(enqueued, [id]);
+  } finally {
+    queue.enqueueWhatsAppMessage = previous;
+  }
 });
 
 test('keyword intents map to personal bot actions', () => {

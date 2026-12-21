@@ -234,6 +234,86 @@ router.post('/send', async (req, res) => {
   }
 });
 
+router.get('/campaigns', async (_req, res) => {
+  try {
+    const campaigns = await (await mongo.collection('whatsapp_campaigns'))
+      .find({}, { projection: { _id: 1, message: 1, recipients: 1, status: 1, scheduled_at: 1, time_zone: 1, created_at: 1, delivered_at: 1 } })
+      .sort({ created_at: -1 })
+      .limit(100)
+      .toArray();
+    return res.json(campaigns);
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.campaigns_read_failed');
+    return res.status(503).json({ error: 'campaigns_unavailable' });
+  }
+});
+
+router.post('/campaigns', async (req, res) => {
+  const { recipientIds, message, scheduledAt } = req.body || {};
+  if (!Array.isArray(recipientIds) || recipientIds.length === 0 || recipientIds.length > MAX_CAMPAIGN_RECIPIENTS) {
+    return res.status(400).json({ error: 'invalid_recipient_count', maxRecipients: MAX_CAMPAIGN_RECIPIENTS });
+  }
+  const ids = recipientIds.map((id) => normalizePhone(id));
+  if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
+    return res.status(400).json({ error: 'invalid_recipients' });
+  }
+  if (typeof message !== 'string' || !message.trim() || message.trim().length > MAX_CAMPAIGN_MESSAGE_LENGTH) {
+    return res.status(400).json({ error: 'invalid_message', maxLength: MAX_CAMPAIGN_MESSAGE_LENGTH });
+  }
+
+  try {
+    const schedule = await availability.getSchedule();
+    const dueAt = availability.localDateTimeToUtc(scheduledAt, schedule.timezone);
+    if (!dueAt || dueAt.getTime() < Date.now() + 60 * 1000) {
+      return res.status(400).json({ error: 'scheduled_time_too_soon' });
+    }
+    if (dueAt.getTime() > Date.now() + 365 * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({ error: 'scheduled_time_too_far' });
+    }
+
+    const contacts = await (await mongo.collection('whatsapp_contacts'))
+      .find({ _id: { $in: ids }, opted_in: true }, { projection: { _id: 1, phone: 1, name: 1 } })
+      .toArray();
+    if (contacts.length !== ids.length) return res.status(400).json({ error: 'invalid_recipients' });
+
+    const contactsById = new Map(contacts.map((contact) => [String(contact._id), contact]));
+    const now = new Date();
+    const campaign = {
+      _id: crypto.randomUUID(),
+      message: message.trim(),
+      recipients: ids.map((id) => {
+        const contact = contactsById.get(id);
+        return { phone: contact.phone, name: contact.name || '', status: 'pending' };
+      }),
+      status: 'pending',
+      scheduled_at: dueAt,
+      time_zone: schedule.timezone,
+      attempts: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    await (await mongo.collection('whatsapp_campaigns')).insertOne(campaign);
+    return res.status(201).json(campaign);
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.campaign_schedule_failed');
+    return res.status(503).json({ error: 'campaign_schedule_failed' });
+  }
+});
+
+router.delete('/campaigns/:id', async (req, res) => {
+  try {
+    const result = await (await mongo.collection('whatsapp_campaigns')).updateOne(
+      { _id: req.params.id, status: 'pending' },
+      { $set: { status: 'cancelled', cancelled_at: new Date(), updated_at: new Date() } },
+    );
+    if (!result.matchedCount) return res.status(409).json({ error: 'campaign_not_cancellable' });
+    return res.json({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.campaign_cancel_failed');
+    return res.status(503).json({ error: 'campaign_cancel_failed' });
+  }
+});
+
 router.get('/bookings', async (_req, res) => {
   try {
     const bookings = await (await mongo.collection('bookings'))

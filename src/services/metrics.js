@@ -13,6 +13,9 @@ const counters = {
   handoffs: 0,
   followupsSent: 0,
   groupSkips: 0,
+  duplicateMessagesSkipped: 0,
+  messagesIgnored: 0,
+  noticesThrottled: 0,
 };
 
 const inc = (key, amount = 1) => {

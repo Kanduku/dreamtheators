@@ -74,6 +74,10 @@ async function start() {
     process.exitCode = 1;
     return;
   }
+  logger.info({
+    responderId: config.responderId,
+    phoneNumberIdSuffix: config.phoneNumberId ? String(config.phoneNumberId).slice(-4) : null,
+  }, 'service.identity');
   if (mode === 'sqlite') followup.restore();
   queue.start();
   followup.start();

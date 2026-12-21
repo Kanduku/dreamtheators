@@ -6,16 +6,16 @@ const FAQ = [
     a: () => `${PROFILE.ownerName} (${PROFILE.role}, ${PROFILE.location}). ${PROFILE.about}`,
   },
   {
-    q: 'What do you do / services?',
-    a: () => `I can help with projects and inquiries related to ${PROFILE.role}. For specific scope, pricing, or timelines, I can take a message for the owner.`,
+    q: 'What do you do?',
+    a: () => "I answer questions about the owner's work, projects, and contact details; pass along messages; and collect appointment requests. Send a preferred date and time for an appointment — the owner must confirm it.",
   },
   {
     q: 'How can I contact you?',
     a: () => `Email: ${PROFILE.contact.email}. Website: ${PROFILE.contact.website}. You can also type "message" to leave a note.`,
   },
   {
-    q: 'Availability',
-    a: () => `${PROFILE.availability}`,
+    q: 'When are you available?',
+    a: () => 'I check messages here as they arrive and reply as soon as I can. For an appointment, send your preferred date and time; the owner must confirm the slot.',
   },
   {
     q: 'Pricing',

@@ -36,7 +36,13 @@ function createApp() {
   });
   app.get('/health', (_req, res) => {
     const detailed = !config.isProduction;
-    const body = { status: 'ok', uptime: Math.round(process.uptime()), version: config.version };
+    const body = {
+      status: 'ok',
+      uptime: Math.round(process.uptime()),
+      version: config.version,
+      responderId: config.responderId,
+      phoneNumberIdSuffix: config.phoneNumberId ? String(config.phoneNumberId).slice(-4) : null,
+    };
     if (detailed) {
       body.config = {
         verifyToken: Boolean(config.verifyToken),

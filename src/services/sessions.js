@@ -120,4 +120,14 @@ async function touch(phone) {
 
 loadFromFile();
 
-module.exports = { get, set, clear, touch, setExpireHandler, SESSION_TTL_MS, _test: { sessions, timers } };
+module.exports = {
+  get, set, clear, touch, setExpireHandler, SESSION_TTL_MS,
+  _test: {
+    sessions, timers,
+    clearAll: () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      sessions.clear();
+    },
+  },
+};

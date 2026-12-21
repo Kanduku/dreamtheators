@@ -67,6 +67,17 @@ function kvSet(ns, key, value, ttlMs) {
     .run(ns, key, JSON.stringify(value), expiresAt, now());
   return true;
 }
+
+// Atomically claim a key. An expired claim is reusable; a live claim is not.
+function kvClaim(ns, key, value, ttlMs) {
+  const d = open(); if (!d) return false;
+  const expiresAt = ttlMs ? now() + ttlMs : null;
+  const result = d.prepare(`INSERT INTO kv(ns,key,value,expires_at,updated_at) VALUES(?,?,?,?,?)
+    ON CONFLICT(ns,key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at, updated_at=excluded.updated_at
+    WHERE kv.expires_at IS NULL OR kv.expires_at <= ?`)
+    .run(ns, key, JSON.stringify(value), expiresAt, now(), now());
+  return result.changes > 0;
+}
 function kvDelete(ns, key) {
   const d = open(); if (!d) return false;
   return d.prepare('DELETE FROM kv WHERE ns=? AND key=?').run(ns, key).changes > 0;
@@ -152,7 +163,7 @@ function close() { if (db && typeof db.close === 'function') db.close(); db = nu
 
 module.exports = {
   open, getMode,
-  kvGet, kvSet, kvDelete, kvDeleteByPrefix, kvEntries, kvPrune,
+  kvGet, kvSet, kvClaim, kvDelete, kvDeleteByPrefix, kvEntries, kvPrune,
   enqueueEvent, claimEvents, completeEvent, failEvent, recoverStaleEvents,
   saveMessageRecord, listMessages, getMessageById, updateMessageStatus, deleteMessagesForPhone, pruneMessages,
   logOutbound, updateOutboundStatus, close,

@@ -1,4 +1,5 @@
-const { randomBytes } = require('crypto');
+const { createHash, randomBytes } = require('crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const wa = require('./whatsapp');
 const messages = require('./messages');
 const sessions = require('./sessions');
@@ -66,21 +67,217 @@ function isOwner(from) {
   return Boolean(config.ownerPhone) && normalizePhone(from) === normalizePhone(config.ownerPhone);
 }
 
+const REPLY_CLAIM_TTL_MS = 15 * 60 * 1000;
+const IGNORE_NOTICE_TTL_MS = 60 * 60 * 1000;
+const replyContext = new AsyncLocalStorage();
+const replyClaims = new Map();
+
+function markReplySent() {
+  const context = replyContext.getStore();
+  if (context) context.sent = true;
+}
+
+function cleanupClaims(now = Date.now()) {
+  if (replyClaims.size <= 1000) return;
+  for (const [key, value] of replyClaims) {
+    if (value.expiresAt <= now) replyClaims.delete(key);
+  }
+}
+
+// Atomically claim a key. Expired claims are reusable; live claims are not.
+async function claimOnce(key, ttlMs = REPLY_CLAIM_TTL_MS) {
+  if (!key) return { ok: true, token: null };
+  const token = randomBytes(16).toString('hex');
+  const now = Date.now();
+
+  if (mongo.isEnabled()) {
+    const expiresAt = new Date(now + ttlMs);
+    try {
+      const result = await (await mongo.collection('dedupe_keys')).updateOne(
+        { _id: key, $or: [{ expiresAt: { $lte: new Date(now) } }, { expiresAt: { $exists: false } }] },
+        {
+          $set: { expiresAt, token, status: 'claimed', updated_at: new Date(now) },
+          $setOnInsert: { created_at: new Date(now), kind: key.split(':')[0] },
+        },
+        { upsert: true },
+      );
+      if (result.upsertedCount || result.modifiedCount || result.matchedCount) return { ok: true, token };
+      return { ok: false, token: null };
+    } catch (err) {
+      if (err.code === 11000) return { ok: false, token: null };
+      // Mongo is unavailable: still dedupe inside this process instead of replying twice.
+      logger.warn({ kind: key.split(':')[0], err: err.name, code: err.code }, 'reply_claim_local_fallback');
+    }
+  }
+
+  cleanupClaims(now);
+  const existing = replyClaims.get(key);
+  if (existing && existing.expiresAt > now) return { ok: false, token: null };
+  replyClaims.set(key, { token, expiresAt: now + ttlMs });
+  return { ok: true, token };
+}
+
+async function releaseClaim(key, token) {
+  if (!key || !token) return;
+  // Clear the local fallback too: Mongo may have been unavailable when the claim was made.
+  const existing = replyClaims.get(key);
+  if (existing?.token === token) replyClaims.delete(key);
+  if (mongo.isEnabled()) {
+    try {
+      await (await mongo.collection('dedupe_keys')).deleteOne({ _id: key, token });
+    } catch (err) {
+      logger.warn({ kind: key.split(':')[0], err: err.name, code: err.code }, 'reply_claim_release_failed');
+    }
+  }
+}
+
+function replyClaimKey(msg) {
+  return msg?.id ? `reply:${String(msg.id)}` : null;
+}
+
+function ignoredNoticeKey(to, ignored) {
+  const detail = `${ignored.reason}:${ignored.detail || ''}`;
+  const hash = createHash('sha256').update(detail).digest('hex').slice(0, 16);
+  return `ignored:${normalizePhone(to) || 'unknown'}:${hash}`;
+}
+
+async function sendOwnerNoticeOnce(key, to, body, ttlMs = REPLY_CLAIM_TTL_MS) {
+  if (!to) return false;
+  const claim = await claimOnce(key, ttlMs);
+  if (!claim.ok) {
+    metrics.inc('noticesThrottled');
+    return false;
+  }
+  try {
+    await reliableText(to, body);
+    return true;
+  } catch (err) {
+    await releaseClaim(key, claim.token);
+    throw err;
+  }
+}
+
+const STRUCTURED_MESSAGE_TYPES = new Set([
+  'interactive', 'button', 'audio', 'voice', 'image', 'video', 'document',
+  'reaction', 'sticker', 'location', 'system', 'order', 'unsupported',
+  'poll', 'event', 'chat_change', 'contacts_array', 'ephemeral',
+  'missed_call', 'call', 'contacts', 'album',
+]);
+
+function textValue(value) {
+  if (typeof value === 'string') return value.trim();
+  return String(value?.body ?? value?.text ?? value?.caption ?? '').trim();
+}
+
+function quotedTextFrom(msg) {
+  const context = msg?.context || {};
+  const quoted = context.quoted || context.quoted_message || {};
+  return textValue(context.quoted_text)
+    || textValue(quoted.text)
+    || textValue(quoted.body)
+    || textValue(quoted.caption)
+    || '';
+}
+
 function parseInput(msg) {
-  if (msg.type === 'text') return { id: null, text: (msg.text?.body || '').trim(), type: 'text' };
-  if (msg.type === 'interactive') {
+  const type = String(msg?.type || '').toLowerCase();
+  const body = textValue(msg?.text);
+  const quotedText = quotedTextFrom(msg);
+  const text = [quotedText, body].filter(Boolean).join('\n').trim();
+
+  // Cloud API messages occasionally arrive with a body but no/odd type. Prefer the body.
+  if (type === 'text' || (body && !STRUCTURED_MESSAGE_TYPES.has(type))) {
+    return { id: null, text, rawText: body, quotedText, type: 'text' };
+  }
+  if (type === 'interactive' || msg?.interactive) {
     const r = msg.interactive?.list_reply || msg.interactive?.button_reply || {};
-    return { id: r.id || null, text: (r.title || '').trim(), type: 'interactive' };
+    return { id: r.id || null, text: (r.title || '').trim(), rawText: (r.title || '').trim(), type: 'interactive' };
   }
-  if (msg.type === 'button') return { id: msg.button?.payload || null, text: (msg.button?.text || '').trim(), type: 'button' };
-  if (msg.type === 'audio' || msg.type === 'voice') {
+  if (type === 'button' || msg?.button) {
+    const text = (msg.button?.text || '').trim();
+    return { id: msg.button?.payload || null, text, rawText: text, type: 'button' };
+  }
+  if (type === 'audio' || type === 'voice' || msg?.audio || msg?.voice) {
     const a = msg.audio || msg.voice || {};
-    return { id: null, text: '', type: 'audio', mediaId: a.id, mimeType: a.mime_type || 'audio/ogg' };
+    return { id: null, text: '', rawText: '', type: 'audio', mediaId: a.id, mimeType: a.mime_type || 'audio/ogg' };
   }
-  if (msg.type === 'image') return { id: null, text: (msg.image?.caption || '').trim(), type: 'image', mediaId: msg.image?.id, mimeType: msg.image?.mime_type || 'image/jpeg' };
-  if (msg.type === 'video') return { id: null, text: (msg.video?.caption || '').trim(), type: 'video' };
-  if (msg.type === 'document') return { id: null, text: (msg.document?.caption || '').trim(), type: 'document' };
-  return { id: null, text: '', unsupported: true, mediaType: msg.type || 'unknown' };
+  if (type === 'image' || msg?.image) {
+    const caption = (msg.image?.caption || '').trim();
+    return { id: null, text: caption, rawText: caption, type: 'image', mediaId: msg.image?.id, mimeType: msg.image?.mime_type || 'image/jpeg' };
+  }
+  if (type === 'video' || msg?.video) {
+    const caption = (msg.video?.caption || '').trim();
+    return { id: null, text: caption, rawText: caption, type: 'video', mediaId: msg.video?.id };
+  }
+  if (type === 'document' || msg?.document) {
+    const caption = (msg.document?.caption || '').trim();
+    return { id: null, text: caption, rawText: caption, type: 'document', mediaId: msg.document?.id };
+  }
+  return { id: null, text: '', rawText: '', type: type || 'unknown', unsupported: true, mediaType: type || msg?.type || 'unknown' };
+}
+
+function isForwardedMessage(msg) {
+  const context = msg?.context || {};
+  return context.forwarded === true
+    || context.forwarded === 'true'
+    || Boolean(context.forwarded_from)
+    || msg?.forwarded === true;
+}
+
+const SHORT_LINK_PATTERN = /https?:\/\/(?:www\.)?(?:onelink\.me|bit\.ly|tinyurl\.com|t\.co|tiny\.cc|is\.gd)\/\S+/i;
+const PROMO_PATTERN = /(?:follow[- ]?up of your recent session|limited[- ]?(?:time|period)|special offer|discount|offer(?:s)? (?:only|ends|valid)|click here to (?:claim|register|join|get|know more)|join (?:our|the) (?:webinar|course|group|telegram)|free (?:course|trial|webinar|session|class|guide)|register now|last chance|buy now|astro[l]?okal|buy\s*1\s*get\s*1)/i;
+
+function isPromotionalText(text) {
+  const body = String(text || '').trim();
+  if (!body) return false;
+  return SHORT_LINK_PATTERN.test(body) || PROMO_PATTERN.test(body);
+}
+
+function isOptOutCommand(text) {
+  return /^(?:stop|unsubscribe|cancel messages|opt out|remove me|no more messages|do not message me|don't message me)[!. ]*$/i.test(String(text || '').trim());
+}
+
+function classifyIgnorableMessage(msg, input) {
+  // Opt-out keywords are valid commands even when a promo says "unsubscribe".
+  if (isOptOutCommand(input.rawText || input.text)) return null;
+  if (isForwardedMessage(msg)) {
+    return { reason: 'forwarded', detail: input.rawText ? 'text' : (input.mediaType || input.type || msg?.type || 'unknown') };
+  }
+  if (input.unsupported) {
+    return { reason: 'unsupported', detail: input.mediaType || input.type || msg?.type || 'unknown' };
+  }
+  if (isPromotionalText(input.rawText)) {
+    return { reason: 'promo', detail: createHash('sha256').update(input.rawText).digest('hex').slice(0, 16) };
+  }
+  // Images are handled by their own AI/owner branch; only silent media types are ignored here.
+  const mediaOnly = ['video', 'document'].includes(input.type) && !input.text;
+  if (mediaOnly) return { reason: 'media_only', detail: input.type };
+  return null;
+}
+
+async function handleIgnoredMessage(to, msg, input, ignored, owner) {
+  metrics.inc('messagesHandled');
+  metrics.inc('messagesIgnored');
+  logEvent('message_ignored', {
+    from: maskPhone(to),
+    reason: ignored.reason,
+    mediaType: ignored.detail,
+    messageId: msg?.id || '-',
+  });
+
+  if (config.ownerPhone && !owner) {
+    // Owner alerts must never become a customer-facing fallback or a second reply.
+    try {
+      await sendOwnerNoticeOnce(
+        ignoredNoticeKey(to, ignored),
+        config.ownerPhone,
+        `🔔 *Ignored message*\nFrom: +${to}\nReason: ${ignored.reason}\nType: ${ignored.detail}\nMessage ID: ${msg?.id || '-'}\n\nNo automated reply was sent.`,
+        IGNORE_NOTICE_TTL_MS,
+      );
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'ignored_owner_notice_failed');
+    }
+  }
 }
 
 const MENU_IDS = new Set(['about', 'projects', 'contact', 'message', 'help', 'menu']);
@@ -155,6 +352,7 @@ async function safeButtons(to, body, buttons, options = {}) {
   const localizedBody = options.localize === false ? ai.sanitizeReply(body) : strings[0];
   const localizedButtons = buttons.map((button, index) => ({ ...button, title: strings[index + 1] }));
   const result = await wa.buttons(to, localizedBody, localizedButtons);
+  if (result.ok) markReplySent();
   if (result.ok && options.logConversation !== false) await logConversationSafely(to, 'assistant', localizedBody);
   return result;
 }
@@ -183,6 +381,7 @@ async function safeList(to, options) {
     title,
     rows,
   });
+  if (result.ok) markReplySent();
   if (result.ok) await logConversationSafely(to, 'assistant', body);
   return result;
 }
@@ -210,6 +409,7 @@ async function reliableText(to, body) {
       code: result.status || result.error || 'send_failed',
     });
   }
+  markReplySent();
   return result;
 }
 
@@ -428,15 +628,30 @@ async function handleUrgentHandoff(to, text) {
       logger.error({ err: err.name, code: err.code }, 'handoff.persist_failed');
     }
   }
-  const canNotifyOwner = config.ownerPhone && !isOwner(to);
+
+  const canNotifyOwner = Boolean(config.ownerPhone) && !isOwner(to);
+  // One acknowledgement. Reply dedupe by WhatsApp message ID prevents a second one on retry.
   await safeSend(to, canNotifyOwner
-    ? 'This sounds time-sensitive, so the owner needs to respond directly. Automated replies are paused while they take over. If this is about an appointment, include your preferred day and time.'
+    ? 'I’ve flagged this as urgent and paused automated replies. The owner will take it from here. If this is about an appointment, send your preferred day and time.'
     : 'This needs a person to help, but I cannot notify the owner from this chat. Automated replies are paused; please contact the owner directly.');
+
   if (canNotifyOwner) {
-    await reliableText(config.ownerPhone,
-      `🔴 *Urgent / human request*\nFrom: +${to}\nMessage: ${String(text || '').slice(0, 400)}\n\nReply to them directly on WhatsApp.`);
+    const message = replyContext.getStore()?.message;
+    const noticeKey = `notice:urgent:${normalizePhone(to) || 'unknown'}:${String(message?.id || 'manual')}`;
+    try {
+      await sendOwnerNoticeOnce(noticeKey, config.ownerPhone,
+        `🔴 *Urgent / human request*\nFrom: +${to}\nMessage: ${String(text || '').slice(0, 400)}\nMessage ID: ${message?.id || '-'}\n\nReply to them directly on WhatsApp.`);
+    } catch (err) {
+      // The customer has already been acknowledged; do not send an error fallback.
+      logger.warn({ err: err.name, code: err.code }, 'urgent_owner_notice_failed');
+    }
   }
-  await knowledge.recordUnanswered({ phone: to, text, category: 'human handoff', reason: 'urgent or human assistance requested' });
+
+  try {
+    await knowledge.recordUnanswered({ phone: to, text, category: 'human handoff', reason: 'urgent or human assistance requested' });
+  } catch (err) {
+    logger.warn({ err: err.name, code: err.code }, 'handoff.record_unanswered_failed');
+  }
   return 'urgent_handoff';
 }
 
@@ -487,8 +702,8 @@ function faqDirectReply(text) {
     }
     return `${details.join(' ')} I can share more about a specific project or help with an inquiry. What would you like to know?`;
   }
-  if (/\b(what do you do(?: for me)?|what c(?:an|a)n? you do(?: for me)?|how can you help|what can you help me with|what services do you offer)\b/.test(t)) {
-    return "I can answer questions about the owner's work and contact details, pass along a message, and submit appointment requests for the owner to confirm. What would help?";
+  if (/\b(what do you do(?: for me)?|what c(?:an|a)n? you do(?: for me)?|how can you help(?: me)?|what can you help me with|what services do you (?:offer|provide))\b/.test(t)) {
+    return "I answer questions about the owner's work, projects, and contact details; I can pass along a message; and I can collect appointment requests. For an appointment, send your preferred date and time — the owner must confirm it. What would help?";
   }
   if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
   if (/^(?:where are you|where is the owner|where are you located|what is your location|where do you live)[?!. ]*$/i.test(t)) {
@@ -516,10 +731,11 @@ function faqDirectReply(text) {
     return `Here are the contact details I have for ${ownerLabel()}:\n${details.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\nType "message" if you would like me to pass a note along.`;
   }
   if (/\b(hours|availability|available|free time|when.*(reply|respond|available|free))\b/.test(t) && t.length < 80) {
-    const availability = profileValue(C.PROFILE.availability);
-    return availability
-      ? `${availability}. Appointment times still need confirmation from the owner.`
-      : 'I don’t have confirmed personal availability. I can submit an appointment request, and the owner can confirm a time.';
+    const configured = profileValue(C.PROFILE.availability);
+    const timing = configured
+      ? `${configured} `
+      : 'I check messages here as they arrive and reply as soon as I can. ';
+    return `${timing}For an appointment, send your preferred date and time; the owner must confirm the slot.`;
   }
   return null;
 }
@@ -1110,7 +1326,33 @@ async function handleOwnerCommand(to, text) {
 // ---------------- main entry ----------------
 async function handleMessage(msg) {
   if (!msg?.from) return;
-  return limitByKey(msg.from, () => handleMessageInner(msg));
+
+  const key = replyClaimKey(msg);
+  let claim = { ok: true, token: null };
+  if (key) {
+    try {
+      claim = await claimOnce(key, REPLY_CLAIM_TTL_MS);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'reply_claim_check_failed');
+      claim = { ok: true, token: null };
+    }
+    if (!claim.ok) {
+      metrics.inc('duplicateMessagesSkipped');
+      logEvent('duplicate_message_skipped', { from: maskPhone(msg.from), messageId: String(msg.id) });
+      return;
+    }
+  }
+
+  return limitByKey(msg.from, () => replyContext.run({ sent: false, message: msg }, async () => {
+    try {
+      return await handleMessageInner(msg);
+    } catch (err) {
+      // Release the claim only when no outbound reply was sent, so a queue retry can try again.
+      const sent = Boolean(replyContext.getStore()?.sent);
+      if (!sent && key && claim.token) await releaseClaim(key, claim.token);
+      throw err;
+    }
+  }));
 }
 
 async function handleMessageInner(msg) {
@@ -1120,12 +1362,7 @@ async function handleMessageInner(msg) {
     input.text = redactSensitiveText(input.text);
     let t = input.text.toLowerCase();
     const owner = isOwner(to);
-    const recentMessages = mongo.isEnabled() ? await records.recentConversation(to, 8) : [];
-    const conversationContext = recentMessages.slice().reverse()
-      .map((row) => `${row.role === 'user' ? 'User' : 'Assistant'}: ${row.text}`)
-      .join('\n')
-      .slice(0, 2500);
-    if (input.type !== 'audio') await setCurrentUserText(to, input.text);
+    const ignored = owner ? null : classifyIgnorableMessage(msg, input);
 
     if (isGroupMessage(msg) && config.groupMentionOnly && !isMentioned(msg)) {
       metrics.inc('groupSkips');
@@ -1134,19 +1371,30 @@ async function handleMessageInner(msg) {
     }
 
     logEvent('message_in', { from: maskPhone(to), type: msg.type, hasId: Boolean(input.id), owner });
-    await followup.cancel(to);
-
-    if (!owner && /^(stop|unsubscribe|cancel messages|opt out)$/i.test((input.text || '').trim())) {
-      try { await records.optOutContact(to, 'whatsapp_keyword'); } catch (err) { logger.warn({ err: err.name, code: err.code }, 'optout.persist_failed'); }
-      await safeSend(to, 'You have been opted out of campaign messages. Reply anytime if you need help.');
-      metrics.inc('messagesHandled');
-      return;
-    }
-
     await safeMarkRead(msg.id);
 
     if (!owner && (localHandoffs.has(String(to)) || await records.hasActiveHandoff(to))) {
       logEvent('auto_reply_paused_for_handoff', { from: maskPhone(to) });
+      return;
+    }
+
+    if (ignored) {
+      await handleIgnoredMessage(to, msg, input, ignored, owner);
+      return;
+    }
+
+    const recentMessages = mongo.isEnabled() ? await records.recentConversation(to, 8) : [];
+    const conversationContext = recentMessages.slice().reverse()
+      .map((row) => `${row.role === 'user' ? 'User' : 'Assistant'}: ${row.text}`)
+      .join('\n')
+      .slice(0, 2500);
+    if (input.type !== 'audio') await setCurrentUserText(to, input.text);
+    await followup.cancel(to);
+
+    if (!owner && isOptOutCommand(input.rawText || input.text)) {
+      try { await records.optOutContact(to, 'whatsapp_keyword'); } catch (err) { logger.warn({ err: err.name, code: err.code }, 'optout.persist_failed'); }
+      await safeSend(to, 'You have been opted out of campaign messages. Reply anytime if you need help.');
+      metrics.inc('messagesHandled');
       return;
     }
 
@@ -1271,20 +1519,11 @@ ${translation.slice(0, 500)}`);
       return;
     }
 
-    const mediaOnly = ['image', 'video', 'document'].includes(input.type) && !input.text;
+    // Defensive fallback: ignored messages normally return earlier. Never reply to the sender here.
+    const mediaOnly = ['video', 'document'].includes(input.type) && !input.text;
     if (input.unsupported || mediaOnly) {
       metrics.inc('messagesHandled');
-      await safeSend(to, "I can only read text or voice notes at the moment. Please send your message as text and I will assist you.");
-      if (config.ownerPhone && !owner) {
-        await reliableText(config.ownerPhone,
-          `🔔 *Non-text message received*
-From: +${to}
-Type: ${input.mediaType || input.type}
-Message ID: ${msg.id || '-'}
-
-(Ask them to send a text message, or follow up directly.)`);
-      }
-      logEvent('unsupported_message', { from: maskPhone(to), mediaType: input.mediaType || input.type });
+      logEvent('unsupported_message', { from: maskPhone(to), mediaType: input.mediaType || input.type, messageId: msg.id || '-' });
       return;
     }
 
@@ -1390,6 +1629,7 @@ Message ID: ${msg.id || '-'}
         );
         const result = await wa.text(to, fallback);
         if (!result.ok) throw Object.assign(new Error('WhatsApp error reply delivery failed'), { name: 'WhatsAppDeliveryError', code: result.status || result.error });
+        markReplySent();
       }
     } catch (sendErr) {
       logger.error({ err: sendErr.name, code: sendErr.code }, 'bot.error_reply_failed');
@@ -1834,6 +2074,8 @@ module.exports = {
   _test: {
     rateLimit, summary, lastMessages, setRateLimitEnabled, clearRateLimits,
     clearLocalState: () => { localHandoffs.clear(); currentUserText.clear(); },
+    clearReplyClaims: () => replyClaims.clear(),
     containsDateTime, serviceFromRequest, parseReminderDueAt, appointmentFlowGuidance,
+    classifyIgnorableMessage,
   },
 };
