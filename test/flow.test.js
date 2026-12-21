@@ -571,6 +571,54 @@ test('appointment requests are collected and sent to the owner for confirmation'
   assert.match(ownerAlert.body, /owner confirmation required/i);
 });
 
+test('appointment shorthand and flexible-time requests continue instead of falling back or looping', async () => {
+  try {
+    await bot.handleMessage(msg(USER, 'What can you do for me?', 'wamid.appt-flex1'));
+    const capabilities = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(capabilities.body, /appointment/i);
+
+    await bot.handleMessage(msg(USER, 'Appointment i want', 'wamid.appt-flex2'));
+    const opening = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(opening.body, /What service or meeting is this for/i);
+    assert.doesNotMatch(opening.body, /not able to answer that confidently/i);
+
+    await bot.handleMessage(msg(USER, 'When you are free', 'wamid.appt-flex3'));
+    const flexiblePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(flexiblePrompt.body, /ask the owner to suggest a time/i);
+    assert.match(flexiblePrompt.body, /What service or meeting is this for/i);
+
+    await bot.handleMessage(msg(USER, 'Website consultation', 'wamid.appt-flex4'));
+    const namePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(namePrompt.body, /at a time that works for you/i);
+    assert.match(namePrompt.body, /May I have your name/i);
+
+    await bot.handleMessage(msg(USER, 'Sai Krishna', 'wamid.appt-flex5'));
+    await bot.handleMessage(msg(USER, 'skip', 'wamid.appt-flex6'));
+    const confirmation = calls.filter((call) => call.type === 'buttons' && call.to === USER).pop();
+    assert.match(confirmation.body, /Flexible - owner to propose a time/i);
+    assert.match(confirmation.body, /suggest and confirm a time/i);
+
+    await bot.handleMessage(interactive(USER, 'confirm', 'Send message', 'wamid.appt-flex7'));
+    const sent = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(sent.body, /flexible appointment request was sent/i);
+  } finally {
+    await sessions.clear(USER);
+  }
+});
+
+test('okay book accepts a flexible appointment request without claiming it is booked', async () => {
+  try {
+    await bot.handleMessage(msg(USER, 'Book an appointment for me', 'wamid.appt-okay1'));
+    await bot.handleMessage(msg(USER, 'Okay Book', 'wamid.appt-okay2'));
+    const prompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(prompt.body, /ask the owner to suggest a time/i);
+    assert.match(prompt.body, /What service or meeting is this for/i);
+    assert.doesNotMatch(prompt.body, /booked|confirmed/i);
+  } finally {
+    await sessions.clear(USER);
+  }
+});
+
 test('"fix appointment" captures its proposed time and asks only for the missing service', async () => {
   await bot.handleMessage(msg(USER, 'Fix the appointment at 10 pm tomorrow', 'wamid.appt-fix1'));
   const servicePrompt = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
@@ -594,8 +642,8 @@ test('appointment flow explains availability questions and accepts a date follow
 
   await bot.handleMessage(msg(USER, 'What slot s are available?', 'wamid.appt-help2'));
   const availability = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(availability.body, /can’t see live appointment slots/i);
-  assert.match(availability.body, /owner confirms availability/i);
+  assert.match(availability.body, /can’t see confirmed open slots/i);
+  assert.match(availability.body, /ask the owner to suggest one/i);
 
   await bot.handleMessage(msg(USER, 'Date', 'wamid.appt-help3'));
   const dateClarification = calls.filter((call) => call.type === 'text' && call.to === USER).pop();

@@ -144,6 +144,84 @@ test('owner dashboard saves schedule and previews a busy appointment time', asyn
   }
 });
 
+test('dashboard contact list requires consent and sends only to selected opted-in contacts', async () => {
+  const previousToken = config.adminDashboardToken;
+  const previousIsEnabled = mongo.isEnabled;
+  const previousCollection = mongo.collection;
+  const previousSendText = wa.text;
+  const contacts = new Map();
+  const sent = [];
+  config.adminDashboardToken = 'test-dashboard-key';
+  mongo.isEnabled = () => true;
+  mongo.collection = async (name) => {
+    assert.equal(name, 'whatsapp_contacts');
+    return {
+      find: (filter) => ({
+        sort() { return this; },
+        limit() { return this; },
+        toArray: async () => Array.from(contacts.values()).filter((contact) => (
+          (!filter.opted_in || contact.opted_in)
+          && (!filter._id?.$in || filter._id.$in.includes(contact._id))
+        )),
+      }),
+      updateOne: async (filter, update) => {
+        const existing = contacts.get(filter.phone);
+        if (filter.opted_in && !existing?.opted_in) return { matchedCount: 0 };
+        contacts.set(filter.phone, {
+          ...(existing || update.$setOnInsert || {}),
+          ...update.$set,
+        });
+        return { matchedCount: existing ? 1 : 0 };
+      },
+    };
+  };
+  wa.text = async (to, message) => {
+    sent.push({ to, message });
+    return { ok: true };
+  };
+  const headers = { Authorization: 'Bearer test-dashboard-key', 'Content-Type': 'application/json' };
+  try {
+    const missingConsent = await fetch(`${base}/api/admin/recipients`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ phone: '+1 555 123 4567' }),
+    });
+    assert.equal(missingConsent.status, 400);
+    assert.equal((await missingConsent.json()).error, 'consent_required');
+
+    for (const phone of ['15551234567', '447700900123']) {
+      const added = await fetch(`${base}/api/admin/recipients`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ phone: `+${phone}`, consent: true }),
+      });
+      assert.equal(added.status, 201);
+    }
+
+    const list = await fetch(`${base}/api/admin/recipients`, { headers });
+    assert.equal(list.status, 200);
+    assert.equal((await list.json()).length, 2);
+
+    const campaign = await fetch(`${base}/api/admin/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ recipientIds: ['15551234567'], message: 'A single message' }),
+    });
+    assert.deepEqual(await campaign.json(), {
+      total: 1,
+      sent: 1,
+      failed: 0,
+      results: [{ phone: '15551234567', name: '', status: 'sent' }],
+    });
+    assert.deepEqual(sent, [{ to: '15551234567', message: 'A single message' }]);
+  } finally {
+    config.adminDashboardToken = previousToken;
+    mongo.isEnabled = previousIsEnabled;
+    mongo.collection = previousCollection;
+    wa.text = previousSendText;
+  }
+});
+
 test('dashboard token validation rejects short secrets', () => {
   const result = validateEnv({ ADMIN_DASHBOARD_TOKEN: 'short-dashboard-key' });
   assert.equal(result.ok, false);

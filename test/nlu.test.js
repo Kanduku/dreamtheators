@@ -8,7 +8,9 @@ test('NLU classifies conversation actions and open-ended questions', () => {
   assert.equal(nlu.analyze('  HELLO! ').intent, 'greeting');
   assert.equal(nlu.analyze('Please leave a message for the owner').intent, 'message_request');
   assert.equal(nlu.analyze('Can you please book appointment?').intent, 'appointment_request');
+  assert.equal(nlu.analyze('Appointment i want').intent, 'appointment_request');
   assert.equal(nlu.analyze('Fix the appointment at 10 pm today').intent, 'appointment_request');
+  assert.equal(nlu.analyze('When you are free').intent, 'availability');
   assert.equal(nlu.analyze('What ca you do for me?').intent, 'capabilities');
   assert.equal(nlu.analyze('What doyou do?').intent, 'capabilities');
   assert.equal(nlu.analyze('What do you do?').intent, 'capabilities');

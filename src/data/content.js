@@ -98,6 +98,7 @@ Please choose an option below 👇`,
 
   help: () => `🤖 *HOW I CAN HELP*\n${LINE}\n${fmtList([
     '*about* - know about the owner',
+    '*appointment* - request a meeting (the owner confirms the time)',
     '*projects* - see projects/work',
     '*contact* - get contact & social links',
     '*message* - leave a message for the owner',

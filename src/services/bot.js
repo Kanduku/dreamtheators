@@ -100,7 +100,7 @@ function keywordIntent(t, analysis = nlu.analyze(t)) {
 }
 
 function menuText() {
-  return 'What would you like help with?\nReply with: *about*, *projects*, *contact*, *message*, or *help*.\nOr type your question.';
+  return 'What would you like help with?\nReply with: *about*, *projects*, *contact*, *appointment*, *message*, or *help*.\nOr type your question.';
 }
 
 async function sendMenu(to) {
@@ -515,7 +515,7 @@ function faqDirectReply(text) {
     }
     return `Here are the contact details I have for ${ownerLabel()}:\n${details.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\nType "message" if you would like me to pass a note along.`;
   }
-  if (/\b(hours|availability|available|when.*(reply|respond|available))\b/.test(t) && t.length < 80) {
+  if (/\b(hours|availability|available|free time|when.*(reply|respond|available|free))\b/.test(t) && t.length < 80) {
     const availability = profileValue(C.PROFILE.availability);
     return availability
       ? `${availability}. Appointment times still need confirmation from the owner.`
@@ -1434,7 +1434,7 @@ async function startAppointmentFlow(to, initialRequest) {
 function appointmentFlowGuidance(text) {
   const t = nlu.normalizeText(text).toLowerCase();
   if (/\b(what|which|any|are there|do you have)\b.*\b(slot(?:s|\s+s)?|availability|available|openings?)\b/.test(t)) {
-    return 'I can’t see live appointment slots, but I can check the owner’s busy times. I don’t have confirmed open slots; tell me a day and preferred time, and the owner confirms availability.';
+    return 'I can check the owner’s saved busy times, but I can’t see confirmed open slots. Choose a future day and time, or say “any time is fine” and I’ll ask the owner to suggest one.';
   }
   if (/^(?:date|day|which day|on which day|what day|what date)[?.! ]*$/.test(t)) {
     return 'Please choose a day and preferred time. Pick any future date—for example, tomorrow at 5pm. I’ll check busy times; the owner confirms availability.';
@@ -1445,11 +1445,21 @@ function appointmentFlowGuidance(text) {
   return null;
 }
 
+const FLEXIBLE_APPOINTMENT_TIME = 'Flexible - owner to propose a time';
+
+function isFlexibleAppointmentRequest(text) {
+  const t = nlu.normalizeText(text).toLowerCase().replace(/[.!?]+$/, '').trim();
+  return /^(?:when are you free|when are you available|when you are free|when you’re free|when you're free|whenever you are free|whenever you're free|any\s*time(?:\s+(?:is fine|works))?|anytime(?:\s+(?:is fine|works))?|i am flexible|i'm flexible|whatever works|you choose|first available|next available|any day works|no preference|okay book|ok book|please book|book it|go ahead|yes|sure|okay|ok)$/i.test(t);
+}
+
 async function beginAppointmentIdentity(to, session) {
   session.step = 'name';
   await sessions.set(to, session);
   const { service, preferredDateTime } = session.data;
-  return safeSend(to, `I can submit your request for ${service} on ${preferredDateTime}; the owner must confirm availability. May I have your name?`);
+  const flexible = preferredDateTime === FLEXIBLE_APPOINTMENT_TIME;
+  const timing = flexible ? 'at a time that works for you' : `on ${preferredDateTime}`;
+  const confirmation = flexible ? 'The owner will suggest and confirm a time.' : 'The owner must confirm availability.';
+  return safeSend(to, `I can submit your request for ${service} ${timing}. ${confirmation} May I have your name?`);
 }
 
 async function confirmAppointmentRequest(to, session) {
@@ -1457,7 +1467,10 @@ async function confirmAppointmentRequest(to, session) {
   session.data.message = `Service: ${service}\nPreferred date and time: ${preferredDateTime}`;
   session.step = 'confirm';
   await sessions.set(to, session);
-  return followUpButtonsOrConfirm(to, `${summary(session.data)}\n\nThe owner must confirm availability. Send this request?`);
+  const note = preferredDateTime === FLEXIBLE_APPOINTMENT_TIME
+    ? 'The owner will suggest and confirm a time.'
+    : 'The owner must confirm availability.';
+  return followUpButtonsOrConfirm(to, `${summary(session.data)}\n\n${note} Send this request?`);
 }
 
 async function continueMessageFlow(to, s, input) {
@@ -1585,6 +1598,16 @@ async function continueMessageFlow(to, s, input) {
 
     case 'appointment_details': {
       if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service and preferred date/time under ${MAX_MESSAGE_LEN} characters.`);
+      if (isFlexibleAppointmentRequest(text)) {
+        d.preferredDateTime = FLEXIBLE_APPOINTMENT_TIME;
+        delete d.dateHint;
+        if (!d.service) {
+          s.step = 'appointment_service';
+          await sessions.set(to, s);
+          return safeSend(to, 'Sure—I’ll ask the owner to suggest a time and confirm it. What service or meeting is this for?');
+        }
+        return beginAppointmentIdentity(to, s);
+      }
       const guidance = appointmentFlowGuidance(text);
       if (guidance) return safeSend(to, guidance);
       d.service = d.service || serviceFromRequest(text);
@@ -1782,7 +1805,9 @@ async function finalise(to, s) {
   await sessions.clear(to);
   const warn = saved ? '' : '\n\n_(There was an issue saving this message on my side, but it may still have been delivered.)_';
   const confirmation = d.requestType
-    ? `Your appointment request was sent to the owner. It is not booked until they confirm.${d.bookingId ? ` Reference: ${d.bookingId}.` : ''}`
+    ? `${d.preferredDateTime === FLEXIBLE_APPOINTMENT_TIME
+      ? 'Your flexible appointment request was sent to the owner. They will suggest and confirm a time.'
+      : 'Your appointment request was sent to the owner. It is not booked until they confirm.'}${d.bookingId ? ` Reference: ${d.bookingId}.` : ''}`
     : `Your message was received. Reference: ${id}.`;
   await safeSend(to, `${confirmation}${warn}`);
 
