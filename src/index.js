@@ -65,7 +65,7 @@ async function start() {
     dataDir: config.dataDir,
   }, 'storage.mode');
   logger.info({
-    model: config.geminiModel || 'gemini-3.5-flash',
+    model: config.geminiModel || 'gemini-3.6-flash',
     aiEnabled: config.aiEnabled,
     hasGeminiKey: Boolean(config.geminiApiKey),
   }, 'ai.configuration');

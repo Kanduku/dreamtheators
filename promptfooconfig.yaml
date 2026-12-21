@@ -28,7 +28,7 @@ prompts:
     Return ONLY JSON: {"reply":"<reply in the user's latest language>","needsClarification":false,"suggestHumanHandoff":false,"reason":"..."}
 
 providers:
-  - id: google:gemini-3.5-flash
+  - id: google:gemini-3.6-flash
     config:
       temperature: 0.2
 

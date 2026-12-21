@@ -18,6 +18,6 @@ This project includes `promptfooconfig.yaml` to evaluate the production-aligned 
    - `npx promptfoo view`
 
 ## Before changing models
-- The default model is `gemini-3.5-flash`; `GEMINI_MODEL` can override it for both the live bot and this evaluation.
+- The default model is `gemini-3.6-flash`; `GEMINI_MODEL` can override it for both the live bot and this evaluation.
 - Compare outputs on the same test set (accuracy, clarity, tone, handoff, latency/cost).
 - The live prompt temperature is fixed at `0.2` for factual consistency.

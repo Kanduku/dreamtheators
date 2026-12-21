@@ -75,7 +75,7 @@ router.get('/recipients', async (req, res) => {
     if (optedInOnly) filter.opted_in = true;
     if (tag) filter.tags = tag;
     const recipients = await (await mongo.collection('whatsapp_contacts'))
-      .find(filter, { projection: { _id: 1, phone: 1, name: 1, tags: 1, opted_in: 1, created_at: 1, consent_at: 1, consent_source: 1, opted_out_at: 1 } })
+      .find(filter, { projection: { _id: 1, phone: 1, contact: 1, name: 1, tags: 1, opted_in: 1, created_at: 1, consent_at: 1, consent_source: 1, opted_out_at: 1 } })
       .sort({ created_at: -1 })
       .limit(1000)
       .toArray();
@@ -88,6 +88,9 @@ router.get('/recipients', async (req, res) => {
 
 router.post('/recipients', async (req, res) => {
   const hasSeparatedPhone = req.body?.countryCode !== undefined || req.body?.localNumber !== undefined;
+  const localContact = typeof req.body?.contact === 'string'
+    ? req.body.contact.trim()
+    : typeof req.body?.localNumber === 'string' ? req.body.localNumber.trim() : '';
   const phone = hasSeparatedPhone
     ? normalizeSeparatedPhone(req.body?.countryCode, req.body?.localNumber)
     : normalizePhone(req.body?.phone);
@@ -95,6 +98,9 @@ router.post('/recipients', async (req, res) => {
   const tags = records.normalizeTagList(req.body?.tags);
   if (!phone) return res.status(400).json({ error: 'invalid_phone' });
   if (missingCountryCode(phone)) return res.status(400).json({ error: 'country_code_required' });
+  if (req.body?.contact !== undefined && normalizeSeparatedPhone('+91', localContact) !== phone) {
+    return res.status(400).json({ error: 'invalid_phone' });
+  }
   if (req.body?.consent !== true) return res.status(400).json({ error: 'consent_required' });
 
   try {
@@ -104,13 +110,13 @@ router.post('/recipients', async (req, res) => {
     await collection.updateOne(
       { phone },
       {
-        $set: { phone, name: name || existing?.name || '', tags, opted_in: true, consent_at: now, consent_source: 'owner_dashboard', opted_out_at: null, opt_out_source: null, updated_at: now },
+        $set: { phone, ...(localContact && { contact: localContact }), name: name || existing?.name || '', tags, opted_in: true, consent_at: now, consent_source: 'owner_dashboard', opted_out_at: null, opt_out_source: null, updated_at: now },
         $setOnInsert: { _id: phone, created_at: now },
       },
       { upsert: true },
     );
     await records.logAudit('contact_added', { phone, name, tags });
-    return res.status(201).json({ _id: phone, phone, name: name || existing?.name || '', tags, opted_in: true, created_at: existing?.created_at || now });
+    return res.status(201).json({ _id: phone, phone, contact: localContact || existing?.contact || '', name: name || existing?.name || '', tags, opted_in: true, created_at: existing?.created_at || now });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.recipient_create_failed');
     return res.status(503).json({ error: 'recipient_save_failed' });

@@ -60,7 +60,7 @@ npm start
 The frontend runs at `http://localhost:3001` and proxies `/api/admin` to `https://dreamtheators.onrender.com`. To use a local backend during development, set the frontend `proxy` in `frontend/package.json` to `http://localhost:3000` and start the backend separately. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
 
 The dashboard stores weekly busy periods and date exceptions in MongoDB, checks those periods before collecting appointment requests, and lets the owner review/confirm requests or resume conversations paused for human handoff. It also supports adding consent-confirmed WhatsApp contacts and sending one message to up to 25 selected contacts at a time; delivery is individual and sequential, and recipients can be removed from the send list. Only contacts explicitly marked as opted in by the dashboard can be messaged. Unblocked times are not treated as confirmed availability.
-Contact numbers must include their international calling code. The dashboard's manual entry uses a separate country-code field plus exactly 10 local-number digits; local-only 10-digit legacy contacts must be re-added with the correct country code before they can be messaged.
+Contact numbers must include their international calling code when sent to WhatsApp. The dashboard accepts a 10-digit Indian local number, stores it as `contact`, and adds `91` to the separate `phone` value used for sending. Local-only 10-digit legacy contacts must be re-added through the dashboard before they can be messaged.
 
 Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 
@@ -84,7 +84,7 @@ The app's supported `.env` settings are listed in `.env.example`. Render's `PORT
 Render should keep these existing variables:
 
 - Secrets: `VERIFY_TOKEN`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `APP_SECRET`, `GEMINI_API_KEY`, `MONGODB_URI`, `ADMIN_DASHBOARD_TOKEN`
-- Non-secret settings: `GRAPH_VERSION=v25.0`, `GEMINI_MODEL=gemini-3.5-flash`, `AI_ENABLED=true`, `AI_TIMEOUT_MS=15000`
+- Non-secret settings: `GRAPH_VERSION=v25.0`, `GEMINI_MODEL=gemini-3.6-flash`, `AI_ENABLED=true`, `AI_TIMEOUT_MS=15000`
 - Optional: `OWNER_PHONE`
 
 `PORT` and `NODE_ENV` are managed by Render. `DATA_DIR` is only for local fallback storage. Do not configure Redis, BullMQ, or separate MongoDB username/password variables.
@@ -114,7 +114,7 @@ This is the profile configuration file; `.env` is reserved for the settings list
 The bot replies in a **warm, clear, professional voice**, matching the user's language and tone. Greetings and simple profile/contact questions get direct replies; open-ended questions are answered conversationally by **Google Gemini**.
 
 What it does:
-- Uses Google Gemini only. The default live model is `gemini-3.5-flash`; `GEMINI_MODEL` may override it. The Gemini endpoint stays fixed in code.
+- Uses Google Gemini only. The default live model is `gemini-3.6-flash`; `GEMINI_MODEL` may override it. The Gemini endpoint stays fixed in code.
 - Uses Gemini embeddings (`gemini-embedding-001`) for semantic search across profile details, FAQs, and `knowledge/` documents. Content is chunked, indexed, ranked by cosine similarity, and only relevant chunks are added to the answer prompt. A lexical fallback is used if embedding search is unavailable.
 - Answers general questions from model knowledge; owner-specific answers must be supported by retrieved documents. The bot does not search the live internet.
 - Runs local NLP normalization/tokenization and heuristic NLU for intent, confidence, sentiment, urgency, and common entities. High-confidence action intents guide routing; intent and sentiment hints guide the reply tone. Entity values remain local and are not logged or sent as separate NLU metadata.
@@ -129,7 +129,7 @@ What it does:
 - Group-safe (mention-only by default).
 - Privacy controls: `privacy` notice and `delete my data`.
 
-Set `GEMINI_API_KEY` for AI replies and `MONGODB_URI` for persistence. `GEMINI_MODEL` defaults to `gemini-3.5-flash`; `AI_ENABLED` and `AI_TIMEOUT_MS` are optional existing settings. Only the Mongo URI is needed; do not configure separate username/password variables.
+Set `GEMINI_API_KEY` for AI replies and `MONGODB_URI` for persistence. `GEMINI_MODEL` defaults to `gemini-3.6-flash`; `AI_ENABLED` and `AI_TIMEOUT_MS` are optional existing settings. Only the Mongo URI is needed; do not configure separate username/password variables.
 
 Run `npm run check:mongodb` locally to verify Atlas connectivity and permissions. This command reports the database name but never prints the connection URI.
 

@@ -22,7 +22,7 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-3.5-flash
+        value: gemini-3.6-flash
       - key: AI_ENABLED
         value: "true"
       - key: AI_TIMEOUT_MS

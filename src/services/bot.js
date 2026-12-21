@@ -1182,7 +1182,7 @@ async function handleFreeform(to, text, options = {}) {
     from: maskPhone(to),
     aiEnabled: config.aiEnabled,
     hasGeminiKey: Boolean(config.geminiApiKey),
-    model: config.geminiModel || 'gemini-3.5-flash',
+    model: config.geminiModel || 'gemini-3.6-flash',
     reason: fallbackReason,
   }, 'ai.reply_unavailable_fallback');
   await knowledge.recordUnanswered({

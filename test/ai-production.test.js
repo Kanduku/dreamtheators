@@ -28,7 +28,7 @@ test('Gemini replies in the user language and stores the validated reply', async
         ok: true,
         json: async () => ({
           embeddings: requests.map(() => {
-            const values = Array(ai._test.DEFAULT_MODEL === 'gemini-3.5-flash' ? 768 : 768).fill(0);
+            const values = Array(768).fill(0);
             values[0] = 1;
             return { values };
           }),
@@ -40,7 +40,7 @@ test('Gemini replies in the user language and stores the validated reply', async
     return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: reply }] } }] }) };
   };
   config.geminiApiKey = 'test-key';
-  config.geminiModel = 'gemini-3.5-flash';
+  config.geminiModel = 'gemini-3.6-flash';
   config.aiEnabled = true;
   config.dataDir = dataDir;
   config.mongoUri = '';
@@ -52,7 +52,7 @@ test('Gemini replies in the user language and stores the validated reply', async
     const reply = await ai.generateReply('नमस्ते, क्या आप मदद कर सकते हैं?', 'test-sender', { nlu: { intent: 'question' } });
     assert.equal(reply, 'नमस्ते, मैं आपकी मदद कर सकता हूं।');
     assert.equal(generateCalls.length, 1);
-    assert.ok(generateCalls.every((url) => url.endsWith('/gemini-3.5-flash:generateContent')));
+    assert.ok(generateCalls.every((url) => url.endsWith('/gemini-3.6-flash:generateContent')));
     const history = ai._test.getHistory('test-sender');
     assert.ok(history.length > 0);
     assert.ok(history.some((item) => item.role === 'assistant' && /[\u0900-\u097F]/.test(item.content)));
@@ -130,7 +130,7 @@ test('receipt extraction accepts only structured visible facts from the configur
     };
   };
   config.geminiApiKey = 'test-key';
-  config.geminiModel = 'gemini-3.5-flash';
+  config.geminiModel = 'gemini-3.6-flash';
   config.aiEnabled = true;
   try {
     const receipt = await ai.extractReceiptFacts(Buffer.from('image'), 'image/jpeg');
@@ -142,7 +142,7 @@ test('receipt extraction accepts only structured visible facts from the configur
       spentAt: new Date('2025-03-10T00:00:00.000Z'),
     });
     assert.equal(calls.length, 1);
-    assert.ok(calls[0].url.endsWith('/gemini-3.5-flash:generateContent'));
+    assert.ok(calls[0].url.endsWith('/gemini-3.6-flash:generateContent'));
 
     global.fetch = async () => ({
       ok: true,

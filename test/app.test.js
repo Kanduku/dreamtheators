@@ -214,7 +214,19 @@ test('dashboard contact list requires consent and sends only to selected opted-i
       body: JSON.stringify({ countryCode: '+91', localNumber: '9876543210', consent: true }),
     });
     assert.equal(splitNumber.status, 201);
-    assert.equal((await splitNumber.json()).phone, '919876543210');
+    const splitNumberBody = await splitNumber.json();
+    assert.equal(splitNumberBody.phone, '919876543210');
+    assert.equal(splitNumberBody.contact, '9876543210');
+
+    const localContact = await fetch(`${base}/api/admin/recipients`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ phone: '+911234567890', contact: '1234567890', consent: true }),
+    });
+    assert.equal(localContact.status, 201);
+    const localContactBody = await localContact.json();
+    assert.equal(localContactBody.phone, '911234567890');
+    assert.equal(localContactBody.contact, '1234567890');
 
     for (const phone of ['15551234567', '447700900123']) {
       const added = await fetch(`${base}/api/admin/recipients`, {
@@ -227,7 +239,7 @@ test('dashboard contact list requires consent and sends only to selected opted-i
 
     const list = await fetch(`${base}/api/admin/recipients`, { headers });
     assert.equal(list.status, 200);
-    assert.equal((await list.json()).length, 3);
+    assert.equal((await list.json()).length, 4);
 
     const campaign = await fetch(`${base}/api/admin/send`, {
       method: 'POST',
@@ -384,7 +396,7 @@ test('appointment clarification gives a concrete next step and accepts weekday d
 
 test('AI prompt matches the user language and keeps professional boundaries', () => {
   assert.equal(config.geminiModel, ai._test.DEFAULT_MODEL);
-  assert.equal(ai._test.DEFAULT_MODEL, 'gemini-3.5-flash');
+  assert.equal(ai._test.DEFAULT_MODEL, 'gemini-3.6-flash');
   const prompt = ai._test.systemPrompt();
   assert.match(prompt, /representing the owner of this WhatsApp number/i);
   assert.match(prompt, /Reply in the language and tone of the user’s latest message/i);

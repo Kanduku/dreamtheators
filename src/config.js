@@ -9,6 +9,11 @@ if (!envCheck.ok) {
   for (const err of envCheck.errors) console.error(` - ${err}`);
 }
 
+const configuredGeminiModel = String(raw.GEMINI_MODEL || '').trim();
+if (configuredGeminiModel === 'gemini-3.5-flash') {
+  console.warn('[config] GEMINI_MODEL gemini-3.5-flash is deprecated; using gemini-3.6-flash.');
+}
+
 const normalizePhone = (value) => {
   const digits = String(value || '').replace(/\D/g, '');
   if (!digits) return '';
@@ -32,7 +37,9 @@ const config = {
   mongoDatabase: 'dream_theaters_bot',
 
   geminiApiKey: String(raw.GEMINI_API_KEY || '').trim(),
-  geminiModel: String(raw.GEMINI_MODEL || 'gemini-3.5-flash').trim(),
+  geminiModel: configuredGeminiModel === 'gemini-3.5-flash'
+    ? 'gemini-3.6-flash'
+    : configuredGeminiModel || 'gemini-3.6-flash',
   aiTimeoutMs: Math.max(1000, Number(raw.AI_TIMEOUT_MS) || 15000),
   aiEnabled: !/^(false|0|no)$/i.test(String(raw.AI_ENABLED || 'true').trim()),
   aiTemperature: 0.2,
