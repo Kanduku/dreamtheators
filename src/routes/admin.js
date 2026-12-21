@@ -216,6 +216,60 @@ router.post('/handoffs/:phone/resume', async (req, res) => {
   }
 });
 
+router.get('/scheduled-messages', async (_req, res) => {
+  try {
+    return res.json(await records.listScheduledMessages('', 50));
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.scheduled_messages_read_failed');
+    return res.status(503).json({ error: 'scheduled_messages_unavailable' });
+  }
+});
+
+router.post('/scheduled-messages', async (req, res) => {
+  const { recipientIds, message, sendAt } = req.body || {};
+  if (!Array.isArray(recipientIds) || recipientIds.length === 0 || recipientIds.length > MAX_CAMPAIGN_RECIPIENTS) {
+    return res.status(400).json({ error: 'invalid_recipient_count', maxRecipients: MAX_CAMPAIGN_RECIPIENTS });
+  }
+  const ids = recipientIds.map((id) => normalizePhone(id));
+  if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
+    return res.status(400).json({ error: 'invalid_recipients' });
+  }
+  if (typeof message !== 'string' || !message.trim() || message.trim().length > MAX_CAMPAIGN_MESSAGE_LENGTH) {
+    return res.status(400).json({ error: 'invalid_message', maxLength: MAX_CAMPAIGN_MESSAGE_LENGTH });
+  }
+  const sendAtDate = new Date(sendAt);
+  if (!Number.isFinite(sendAtDate.getTime()) || sendAtDate.getTime() <= Date.now()) {
+    return res.status(400).json({ error: 'invalid_send_at' });
+  }
+  try {
+    const contacts = await (await mongo.collection('whatsapp_contacts'))
+      .find({ _id: { $in: ids }, opted_in: true }, { projection: { _id: 1, phone: 1, name: 1 } })
+      .toArray();
+    if (contacts.length !== ids.length) return res.status(400).json({ error: 'invalid_recipients' });
+    const scheduled = await records.createScheduledMessage({
+      ownerPhone: config.ownerPhone || 'owner',
+      recipientIds: ids,
+      message: message.trim(),
+      sendAt: sendAtDate,
+    });
+    return res.status(201).json(scheduled);
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.scheduled_message_create_failed');
+    return res.status(503).json({ error: 'scheduled_message_save_failed' });
+  }
+});
+
+router.delete('/scheduled-messages/:id', async (req, res) => {
+  try {
+    const cancelled = await records.cancelScheduledMessage('', req.params.id);
+    if (!cancelled) return res.status(404).json({ error: 'scheduled_message_not_found' });
+    return res.json({ ok: true });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.scheduled_message_cancel_failed');
+    return res.status(503).json({ error: 'scheduled_message_cancel_failed' });
+  }
+});
+
 router.post('/preview', async (req, res) => {
   try {
     const schedule = await availability.getSchedule();

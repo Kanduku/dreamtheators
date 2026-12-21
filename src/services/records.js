@@ -237,6 +237,53 @@ async function cancelReminder(ownerPhone, id) {
   return result.matchedCount > 0;
 }
 
+async function createScheduledMessage({ ownerPhone, recipientIds, message, sendAt }) {
+  requireMongo();
+  const ids = Array.isArray(recipientIds) ? [...new Set(recipientIds.map((id) => String(id).replace(/\D/g, '')).filter(Boolean))] : [];
+  if (!ids.length) throw new Error('At least one recipient is required');
+  if (ids.length > 25) throw new Error('A maximum of 25 recipients is allowed');
+  const text = redactSensitiveText(message).trim().slice(0, 1000);
+  if (!text) throw new Error('Message is required');
+  const due = sendAt instanceof Date ? sendAt : new Date(sendAt);
+  if (!Number.isFinite(due.getTime()) || due.getTime() <= Date.now()) throw new Error('Scheduled time must be in the future');
+  const now = new Date();
+  const record = {
+    _id: createId('SCH'),
+    owner_phone: String(ownerPhone || ''),
+    recipient_ids: ids,
+    message: text,
+    send_at: due,
+    status: 'pending',
+    attempts: 0,
+    created_at: now,
+    updated_at: now,
+  };
+  await (await mongo.collection('scheduled_messages')).insertOne(record);
+  return record;
+}
+
+async function listScheduledMessages(ownerPhone, limit = 20) {
+  requireMongo();
+  const filter = { status: { $in: ['pending', 'processing'] } };
+  if (ownerPhone) filter.owner_phone = String(ownerPhone);
+  return (await mongo.collection('scheduled_messages'))
+    .find(filter)
+    .sort({ send_at: 1 })
+    .limit(Math.min(100, Math.max(1, Number(limit) || 20)))
+    .toArray();
+}
+
+async function cancelScheduledMessage(ownerPhone, id) {
+  requireMongo();
+  const filter = { _id: String(id), status: { $in: ['pending', 'processing'] } };
+  if (ownerPhone) filter.owner_phone = String(ownerPhone);
+  const result = await (await mongo.collection('scheduled_messages')).updateOne(
+    filter,
+    { $set: { status: 'cancelled', updated_at: new Date() } },
+  );
+  return result.matchedCount > 0;
+}
+
 async function cancelBooking(phone, id) {
   requireMongo();
   const result = await (await mongo.collection('bookings')).updateOne(
@@ -310,4 +357,5 @@ module.exports = {
   recordConversation, recentConversation, findOrder, findBooking, createBookingRequest,
   getBookingById, setBookingStatus, cancelBooking, createExpense, listExpenses,
   createReminder, listReminders, cancelReminder, setHandoff, hasActiveHandoff, clearHandoff, deleteUserData,
+  createScheduledMessage, listScheduledMessages, cancelScheduledMessage,
 };

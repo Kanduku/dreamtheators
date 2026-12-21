@@ -11,6 +11,7 @@ let scheduler = null;
 let running = false;
 const MAX_ATTEMPTS = 5;
 const MAX_REMINDER_ATTEMPTS = 5;
+const MAX_SCHEDULED_ATTEMPTS = 5;
 
 function fallbackStore(phone, payload) {
   if (db.getMode() === 'sqlite') db.kvSet('followups', phone, payload, config.followupDelayMs + 24 * 60 * 60 * 1000);
@@ -107,6 +108,7 @@ async function drainMongo() {
       { $set: { status: 'pending', due_at: new Date(), updated_at: new Date() }, $unset: { processing_at: '' } },
     );
     await drainAdminReminders();
+    await drainScheduledMessages();
   } finally {
     running = false;
   }
@@ -163,6 +165,83 @@ async function drainAdminReminders() {
   );
 }
 
+async function drainScheduledMessages() {
+  const collection = await mongo.collection('scheduled_messages');
+  const now = new Date();
+  const due = await collection.find({ status: 'pending', send_at: { $lte: now } })
+    .sort({ send_at: 1 })
+    .limit(5)
+    .toArray();
+  for (const scheduled of due) {
+    const claimed = await collection.updateOne(
+      { _id: scheduled._id, status: 'pending', send_at: { $lte: new Date() } },
+      { $set: { status: 'processing', processing_at: new Date(), updated_at: new Date() } },
+    );
+    if (!claimed.modifiedCount) continue;
+    try {
+      const ids = Array.isArray(scheduled.recipient_ids) ? scheduled.recipient_ids : [];
+      if (!ids.length) throw new Error('Scheduled message has no recipients');
+      const contacts = await (await mongo.collection('whatsapp_contacts'))
+        .find({ _id: { $in: ids }, opted_in: true }, { projection: { _id: 1, phone: 1, name: 1 } })
+        .toArray();
+      const contactsById = new Map(contacts.map((contact) => [String(contact._id), contact]));
+      const existing = Array.isArray(scheduled.results) ? scheduled.results : [];
+      const doneIds = new Set(existing.filter((r) => r.status === 'sent' || r.status === 'skipped').map((r) => String(r.id)));
+      const results = existing.slice();
+      for (const id of ids) {
+        const key = String(id);
+        if (doneIds.has(key)) continue;
+        const contact = contactsById.get(key);
+        if (!contact) {
+          results.push({ id: key, status: 'skipped' });
+          doneIds.add(key);
+          await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });
+          continue;
+        }
+        const result = await wa.text(contact.phone, scheduled.message);
+        if (!result.ok) throw Object.assign(new Error('WhatsApp scheduled message delivery failed'), { code: result.status || result.error || 'send_failed' });
+        results.push({ id: key, phone: contact.phone, status: 'sent' });
+        doneIds.add(key);
+        await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });
+      }
+      await collection.updateOne(
+        { _id: scheduled._id, status: 'processing' },
+        {
+          $set: {
+            status: 'sent',
+            sent_at: new Date(),
+            results,
+            updated_at: new Date(),
+          },
+          $unset: { processing_at: '' },
+        },
+      );
+      logger.info({ id: scheduled._id, sent: results.filter((r) => r.status === 'sent').length }, 'scheduled_message.sent');
+    } catch (err) {
+      const attempts = Number(scheduled.attempts || 0) + 1;
+      const dead = attempts >= MAX_SCHEDULED_ATTEMPTS;
+      await collection.updateOne(
+        { _id: scheduled._id, status: 'processing' },
+        {
+          $set: {
+            status: dead ? 'dead' : 'pending',
+            attempts,
+            send_at: new Date(Date.now() + Math.min(300000, 30000 * (2 ** attempts))),
+            last_error: `${err.name || 'Error'}${err.code ? ` (${err.code})` : ''}`.slice(0, 300),
+            updated_at: new Date(),
+          },
+          $unset: { processing_at: '' },
+        },
+      );
+      logger.warn({ id: scheduled._id, attempts, dead, err: err.name, code: err.code }, 'scheduled_message.failed');
+    }
+  }
+  await collection.updateMany(
+    { status: 'processing', processing_at: { $lte: new Date(Date.now() - 120000) } },
+    { $set: { status: 'pending', send_at: new Date(), updated_at: new Date() }, $unset: { processing_at: '' } },
+  );
+}
+
 function start() {
   if (scheduler) return;
   scheduler = setInterval(() => {
@@ -208,4 +287,4 @@ async function stop() {
   while (running) await new Promise((resolve) => setTimeout(resolve, 25));
 }
 
-module.exports = { schedule, cancel, restore, start, clearAll, stop, _test: { timers, drainMongo, drainAdminReminders } };
+module.exports = { schedule, cancel, restore, start, clearAll, stop, _test: { timers, drainMongo, drainAdminReminders, drainScheduledMessages } };
