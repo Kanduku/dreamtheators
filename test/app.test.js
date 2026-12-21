@@ -192,6 +192,14 @@ test('dashboard contact list requires consent and sends only to selected opted-i
     assert.equal(missingConsent.status, 400);
     assert.equal((await missingConsent.json()).error, 'consent_required');
 
+    const missingCountryCode = await fetch(`${base}/api/admin/recipients`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ phone: '6305268835', consent: true }),
+    });
+    assert.equal(missingCountryCode.status, 400);
+    assert.equal((await missingCountryCode.json()).error, 'country_code_required');
+
     const invalidLocalNumber = await fetch(`${base}/api/admin/recipients`, {
       method: 'POST',
       headers,
@@ -234,6 +242,16 @@ test('dashboard contact list requires consent and sends only to selected opted-i
     });
     assert.deepEqual(sent, [{ to: '15551234567', message: 'A single message' }]);
 
+    contacts.set('6305268835', { _id: '6305268835', phone: '6305268835', opted_in: true, name: '' });
+    const invalidCampaign = await fetch(`${base}/api/admin/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ recipientIds: ['6305268835'], message: 'Do not send without country code', confirm: true }),
+    });
+    assert.equal(invalidCampaign.status, 400);
+    assert.equal((await invalidCampaign.json()).error, 'recipient_country_code_required');
+    assert.equal(sent.length, 1);
+
     textResult = {
       ok: false,
       results: [{
@@ -275,6 +293,40 @@ test('POST /webhook accepts valid signature', async () => {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': sign(body) }, body,
   });
   assert.equal(r.status, 200);
+});
+
+test('WhatsApp delivery callbacks update the matching scheduled recipient', async () => {
+  const previousIsEnabled = mongo.isEnabled;
+  const previousCollection = mongo.collection;
+  let savedUpdate;
+  const scheduled = {
+    _id: 'schedule-1',
+    results: [{ id: 'recipient-1', phone: '919876543210', status: 'sent', wa_message_ids: ['wamid.2'], delivery_status: 'accepted' }],
+    last_results: [{ id: 'recipient-1', phone: '919876543210', status: 'sent', wa_message_ids: ['wamid.1'] }],
+  };
+  mongo.isEnabled = () => true;
+  mongo.collection = async (name) => {
+    if (name === 'outbound_messages') {
+      return { findOne: async () => ({ scheduled_message_id: scheduled._id, scheduled_recipient_id: 'recipient-1' }) };
+    }
+    assert.equal(name, 'scheduled_messages');
+    return {
+      findOne: async () => scheduled,
+      updateOne: async (_filter, update) => { savedUpdate = update.$set; },
+    };
+  };
+  try {
+    await webhook._test.updateScheduledDeliveryStatus('wamid.1', {
+      status: 'failed',
+      errors: [{ code: 131047, message: 'Re-engagement message required' }],
+    });
+    assert.equal(savedUpdate.results[0].delivery_status, 'accepted');
+    assert.equal(savedUpdate.last_results[0].delivery_status, 'failed');
+    assert.equal(savedUpdate.last_results[0].delivery_error, 'WhatsApp error 131047: Re-engagement message required');
+  } finally {
+    mongo.isEnabled = previousIsEnabled;
+    mongo.collection = previousCollection;
+  }
 });
 
 test('POST /webhook replays the same WhatsApp message ID only once', async () => {

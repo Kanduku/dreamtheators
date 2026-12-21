@@ -198,19 +198,51 @@ async function drainScheduledMessages() {
           await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });
           continue;
         }
+        if (/^\d{10}$/.test(String(contact.phone || ''))) {
+          results.push({
+            id: key,
+            phone: contact.phone,
+            status: 'failed',
+            reason: 'Phone number is missing its country code; re-add it in international format.',
+            at: new Date(),
+          });
+          doneIds.add(key);
+          await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });
+          continue;
+        }
+        const scheduledTracking = {
+          scheduledMessageId: String(scheduled._id),
+          scheduledRecipientId: key,
+        };
+        const sendingResult = { id: key, phone: contact.phone, status: 'sending', at: new Date(), wa_message_ids: [] };
+        const previousResultIndex = results.findIndex((item) => String(item.id) === key);
+        if (previousResultIndex >= 0) results[previousResultIndex] = sendingResult;
+        else results.push(sendingResult);
+        await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });
         const personalized = records.renderTemplateMessage(scheduled.message, contact);
         let result;
         if (scheduled.kind === 'template' && scheduled.template?.name) {
-          result = await wa.template(contact.phone, scheduled.template.name, scheduled.template.languageCode || undefined, scheduled.template.components);
+          result = await wa.template(contact.phone, scheduled.template.name, scheduled.template.languageCode || undefined, scheduled.template.components, scheduledTracking);
         } else if (scheduled.kind === 'media' && scheduled.media?.link) {
-          result = await wa.media(contact.phone, { ...scheduled.media, caption: records.renderTemplateMessage(scheduled.media.caption || scheduled.message || '', contact) });
+          result = await wa.media(contact.phone, { ...scheduled.media, caption: records.renderTemplateMessage(scheduled.media.caption || scheduled.message || '', contact), tracking: scheduledTracking });
         } else {
-          result = await wa.text(contact.phone, personalized);
+          result = await wa.text(contact.phone, personalized, scheduledTracking);
         }
+        const savedScheduled = typeof collection.findOne === 'function'
+          ? await collection.findOne({ _id: scheduled._id })
+          : null;
+        const savedResult = savedScheduled?.results?.find((item) => String(item.id) === key);
+        const delivery = savedResult?.delivery_status
+          ? { delivery_status: savedResult.delivery_status, ...(savedResult.delivery_error && { delivery_error: savedResult.delivery_error }) }
+          : { delivery_status: result.ok ? 'accepted' : 'failed' };
+        const waMessageIds = Array.isArray(result.waMessageIds)
+          ? result.waMessageIds
+          : result.waMessageId ? [result.waMessageId] : [];
+        const resultIndex = results.findIndex((item) => String(item.id) === key);
         if (!result.ok) {
-          results.push({ id: key, phone: contact.phone, status: 'failed', reason: wa.failureReason(result), at: new Date() });
+          results[resultIndex] = { ...sendingResult, ...delivery, wa_message_ids: waMessageIds, status: 'failed', reason: wa.failureReason(result), at: new Date() };
         } else {
-          results.push({ id: key, phone: contact.phone, status: 'sent', at: new Date() });
+          results[resultIndex] = { ...sendingResult, ...delivery, wa_message_ids: waMessageIds, status: 'sent', at: new Date() };
         }
         doneIds.add(key);
         await collection.updateOne({ _id: scheduled._id }, { $set: { results, updated_at: new Date() } });

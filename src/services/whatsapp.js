@@ -39,7 +39,7 @@ function failureReason(result) {
 }
 
 async function callApiRequest(payload, options = {}) {
-  const { retryNetwork = false, kind = 'send' } = options;
+  const { retryNetwork = false, kind = 'send', tracking } = options;
   const outboundId = randomUUID();
   if (!config.phoneNumberId || !config.whatsappToken) {
     metrics.inc('apiFailures');
@@ -54,6 +54,8 @@ async function callApiRequest(payload, options = {}) {
         recipient: String(payload.to || ''),
         kind,
         payload_type: payload.type || 'status',
+        ...(tracking?.scheduledMessageId && { scheduled_message_id: tracking.scheduledMessageId }),
+        ...(tracking?.scheduledRecipientId && { scheduled_recipient_id: tracking.scheduledRecipientId }),
         status: 'sending',
         created_at: new Date(),
         updated_at: new Date(),
@@ -149,11 +151,11 @@ function chunk(body, max = 3800) {
   return parts;
 }
 
-async function text(to, body) {
+async function text(to, body, tracking) {
   const safeBody = ai.sanitizeOutgoingText(body);
   const results = [];
   for (const part of chunk(safeBody)) {
-    results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }, { retryNetwork: false, kind: 'text' }));
+    results.push(await callApi({ to, type: 'text', text: { body: part, preview_url: false } }, { retryNetwork: false, kind: 'text', tracking }));
   }
   return { ok: results.every((result) => result.ok), results, waMessageIds: results.map((r) => r.waMessageId).filter(Boolean) };
 }
@@ -162,23 +164,23 @@ async function sendFollowUp(to, body) {
   return text(to, body || "Just checking in. Please let me know if you still need help.");
 }
 
-async function template(to, name = config.templateName, languageCode = config.templateLang, components) {
+async function template(to, name = config.templateName, languageCode = config.templateLang, components, tracking) {
   const payload = {
     to,
     type: 'template',
     template: { name, language: { code: languageCode || config.templateLang } },
   };
   if (Array.isArray(components) && components.length) payload.template.components = components;
-  return callApi(payload, { retryNetwork: false, kind: 'template' });
+  return callApi(payload, { retryNetwork: false, kind: 'template', tracking });
 }
 
-async function media(to, { type = 'image', link, caption = '', filename } = {}) {
+async function media(to, { type = 'image', link, caption = '', filename, tracking } = {}) {
   const safeType = ['image', 'document', 'video', 'audio'].includes(type) ? type : 'image';
   if (!link || typeof link !== 'string') return { ok: false, error: 'media_link_required' };
   const mediaPayload = { link: String(link).trim() };
   if (caption && safeType !== 'audio') mediaPayload.caption = ai.sanitizeOutgoingText(caption).slice(0, 1000);
   if (filename && safeType === 'document') mediaPayload.filename = String(filename).slice(0, 255);
-  return callApi({ to, type: safeType, [safeType]: mediaPayload }, { retryNetwork: false, kind: safeType });
+  return callApi({ to, type: safeType, [safeType]: mediaPayload }, { retryNetwork: false, kind: safeType, tracking });
 }
 
 const markRead = (messageId) => callApi({ status: 'read', message_id: messageId }, { retryNetwork: false, kind: 'read' });

@@ -25,6 +25,10 @@ function normalizeSeparatedPhone(countryCode, localNumber) {
   return `${countryCode.replace(/\D/g, '')}${localNumber}`;
 }
 
+function missingCountryCode(phone) {
+  return /^\d{10}$/.test(phone);
+}
+
 function tokenMatches(candidate) {
   const expected = config.adminDashboardToken;
   if (!expected || typeof candidate !== 'string') return false;
@@ -90,6 +94,7 @@ router.post('/recipients', async (req, res) => {
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
   const tags = records.normalizeTagList(req.body?.tags);
   if (!phone) return res.status(400).json({ error: 'invalid_phone' });
+  if (missingCountryCode(phone)) return res.status(400).json({ error: 'country_code_required' });
   if (req.body?.consent !== true) return res.status(400).json({ error: 'consent_required' });
 
   try {
@@ -122,7 +127,7 @@ router.post('/recipients/import', async (req, res) => {
     for (const row of rows) {
       const phone = normalizePhone(row?.phone);
       const consent = row?.consent === true || String(row?.consent || '').toLowerCase() === 'true' || String(row?.consent || '') === '1';
-      if (!phone || !consent) { skipped += 1; continue; }
+      if (!phone || missingCountryCode(phone) || !consent) { skipped += 1; continue; }
       const existing = typeof collection.findOne === 'function' ? await collection.findOne({ phone }) : null;
       const now = new Date();
       await collection.updateOne(
@@ -211,6 +216,9 @@ router.post('/send', async (req, res) => {
       .find({ _id: { $in: ids }, opted_in: true }, { projection: { _id: 1, phone: 1, name: 1 } })
       .toArray();
     if (contacts.length !== ids.length) return res.status(400).json({ error: 'invalid_recipients' });
+    if (contacts.some((contact) => missingCountryCode(String(contact.phone || '')))) {
+      return res.status(400).json({ error: 'recipient_country_code_required' });
+    }
 
     const contactsById = new Map(contacts.map((contact) => [String(contact._id), contact]));
     const results = [];
@@ -284,6 +292,9 @@ router.post('/campaigns', async (req, res) => {
       .find({ _id: { $in: ids }, opted_in: true }, { projection: { _id: 1, phone: 1, name: 1 } })
       .toArray();
     if (contacts.length !== ids.length) return res.status(400).json({ error: 'invalid_recipients' });
+    if (contacts.some((contact) => missingCountryCode(String(contact.phone || '')))) {
+      return res.status(400).json({ error: 'recipient_country_code_required' });
+    }
 
     const contactsById = new Map(contacts.map((contact) => [String(contact._id), contact]));
     const now = new Date();

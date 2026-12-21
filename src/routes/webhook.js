@@ -39,6 +39,33 @@ function cleanupSeen(now = Date.now()) {
   for (const [key, value] of seen) if (value.expiresAt <= now) seen.delete(key);
 }
 
+async function updateScheduledDeliveryStatus(messageId, status) {
+  if (!mongo.isEnabled()) return;
+  const outbound = await (await mongo.collection('outbound_messages')).findOne(
+    { wa_message_id: messageId },
+    { projection: { scheduled_message_id: 1, scheduled_recipient_id: 1 } },
+  );
+  if (!outbound?.scheduled_message_id || !outbound.scheduled_recipient_id) return;
+
+  const scheduledCollection = await mongo.collection('scheduled_messages');
+  const scheduled = await scheduledCollection.findOne({ _id: outbound.scheduled_message_id });
+  if (!scheduled) return;
+  const error = status.errors?.[0];
+  const deliveryError = error
+    ? `${error.code ? `WhatsApp error ${error.code}: ` : ''}${error.message || error.title || 'Delivery failed'}`.slice(0, 200)
+    : null;
+  const updateResults = (items, allowInFlightFallback = false) => Array.isArray(items) ? items.map((item) => (
+    (Array.isArray(item.wa_message_ids) && item.wa_message_ids.includes(messageId))
+    || (allowInFlightFallback && item.status === 'sending' && String(item.id) === String(outbound.scheduled_recipient_id))
+      ? { ...item, delivery_status: status.status, ...(deliveryError ? { delivery_error: deliveryError } : { delivery_error: null }) }
+      : item
+  )) : items;
+  const patch = { updated_at: new Date() };
+  if (Array.isArray(scheduled.results)) patch.results = updateResults(scheduled.results, true);
+  if (Array.isArray(scheduled.last_results)) patch.last_results = updateResults(scheduled.last_results);
+  await scheduledCollection.updateOne({ _id: scheduled._id }, { $set: patch });
+}
+
 // Atomically claim the webhook ID before enqueueing so concurrent Meta retries cannot both enqueue.
 async function claimMessage(id) {
   if (!id) return { ok: true, token: null };
@@ -90,7 +117,7 @@ async function releaseMessage(id, token) {
   }
 }
 
-router._test = { clearSeen: () => seen.clear() };
+router._test = { clearSeen: () => seen.clear(), updateScheduledDeliveryStatus };
 
 // 1) Verification handshake
 router.get('/', (req, res) => {
@@ -118,6 +145,16 @@ router.post('/', async (req, res) => {
     return res.sendStatus(400);
   }
 
+  const entries = Array.isArray(body.entry) ? body.entry : [];
+  const changes = entries.flatMap((entry) => Array.isArray(entry?.changes) ? entry.changes : []);
+  const messageCount = changes.reduce((total, change) => (
+    total + (Array.isArray(change?.value?.messages) ? change.value.messages.length : 0)
+  ), 0);
+  const statusCount = changes.reduce((total, change) => (
+    total + (Array.isArray(change?.value?.statuses) ? change.value.statuses.length : 0)
+  ), 0);
+  logger.info({ entryCount: entries.length, messageCount, statusCount }, 'webhook.payload_received');
+
   try {
     // Persist/enqueue before ACK so accepted webhooks are not lost on restart.
     for (const entry of body.entry || []) {
@@ -132,6 +169,7 @@ router.post('/', async (req, res) => {
                   { $set: { wa_message_id: status.id, status: status.status, recipient: status.recipient_id || '', status_payload: status, updated_at: new Date() }, $setOnInsert: { created_at: new Date(), kind: 'unknown' } },
                   { upsert: true },
                 );
+                await updateScheduledDeliveryStatus(status.id, status);
               } else db.updateOutboundStatus(status.id, status.status, status);
             } catch (err) {
               logger.error({ id: status.id, status: status.status, err: err.name, code: err.code }, 'webhook.outbound_status_persist_failed');

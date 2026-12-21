@@ -57,9 +57,10 @@ npm start
 npm start
 ```
 
-The frontend runs at `http://localhost:3001` and proxies `/api/admin` to the local backend at `http://localhost:3000`. To use the deployed Render backend during local development, set the frontend `proxy` in `frontend/package.json` to `https://dreamtheators.onrender.com`. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
+The frontend runs at `http://localhost:3001` and proxies `/api/admin` to `https://dreamtheators.onrender.com`. To use a local backend during development, set the frontend `proxy` in `frontend/package.json` to `http://localhost:3000` and start the backend separately. To serve the UI from the backend instead, build it with `npm run build` in `frontend/`; the backend serves `frontend/build` when that folder exists.
 
 The dashboard stores weekly busy periods and date exceptions in MongoDB, checks those periods before collecting appointment requests, and lets the owner review/confirm requests or resume conversations paused for human handoff. It also supports adding consent-confirmed WhatsApp contacts and sending one message to up to 25 selected contacts at a time; delivery is individual and sequential, and recipients can be removed from the send list. Only contacts explicitly marked as opted in by the dashboard can be messaged. Unblocked times are not treated as confirmed availability.
+Contact numbers must include their international calling code. The dashboard's manual entry uses a separate country-code field plus exactly 10 local-number digits; local-only 10-digit legacy contacts must be re-added with the correct country code before they can be messaged.
 
 Expose it to Meta while developing: `npx ngrok http 3000` and use the https URL.
 
@@ -94,8 +95,9 @@ In production (`NODE_ENV=production` or `RENDER=true`) the app refuses to start 
 
 - **Callback URL:** `https://YOUR-APP.onrender.com/webhook`
 - **Verify token:** same value as `VERIFY_TOKEN`
-- Click **Verify and save**, then subscribe to the **messages** field.
+- Click **Verify and save**, then subscribe to the **messages** field. WhatsApp delivery receipts arrive through this webhook; scheduled-recipient delivery details are recorded after the matching message is accepted and a status callback is received.
 - Set the app to **Live** mode, otherwise real customer messages are not delivered.
+- After sending a real test message to the WhatsApp number, Render logs should show `webhook.payload_received` with message/status counts. `webhook.bad_signature` means `APP_SECRET` does not match the Meta app; no webhook log means Meta is not delivering to this callback URL or the WhatsApp Business Account is not subscribed.
 
 ## 5. Make it yours (important)
 
