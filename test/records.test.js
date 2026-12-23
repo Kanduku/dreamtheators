@@ -82,7 +82,7 @@ test('Mongo record services scope notes, preferences, conversations, orders, and
   const collections = new Map();
   for (const name of [
     'saved_items', 'user_preferences', 'conversation_messages', 'orders', 'bookings',
-    'messages', 'webhook_events', 'outbound_messages', 'unanswered_questions',
+    'messages', 'webhook_events', 'outbound_messages', 'unanswered_questions', 'nlu_review_cases',
     'conversation_memory', 'sessions', 'followups', 'reply_feedback', 'human_handoffs',
     'admin_expenses', 'admin_reminders',
   ]) {
@@ -118,7 +118,17 @@ test('Mongo record services scope notes, preferences, conversations, orders, and
       name: 'Alex',
       service: 'Website consultation',
       preferredDateTime: 'Tomorrow at 3 PM',
+      slotStates: {
+        date: { value: '2026-12-24', certainty: 'confirmed', source: 'customer' },
+        time: { value: '3 PM', certainty: 'confirmed', source: 'customer' },
+      },
+      slotHistory: [{ slot: 'time', from: '2 PM', to: '3 PM', at: new Date().toISOString() }],
+      constraints: { timeRange: ['2 PM', '4 PM'], excludedWeekdays: ['monday', 'noday'] },
     });
+    const bookingRecord = collections.get('bookings').rows.find((row) => row._id === 'BKG-123');
+    assert.equal(bookingRecord.slot_states.time.certainty, 'confirmed');
+    assert.deepEqual(bookingRecord.time_constraints.excludedWeekdays, ['monday']);
+    assert.equal(bookingRecord.slot_history[0].to, '3 PM');
     assert.equal((await records.findBooking('user-a', 'BKG-123')).status, 'pending_owner_confirmation');
     assert.equal(await records.findBooking('user-b', 'BKG-123'), null);
     assert.equal(await records.cancelBooking('user-a', 'BKG-123'), true);

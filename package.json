@@ -9,6 +9,7 @@
     "test": "node --test test/*.test.js",
     "check": "node scripts/lint.js && node --test test/*.test.js && node scripts/check-secrets.js",
     "lint": "node scripts/lint.js",
+    "evaluate:nlu": "node scripts/evaluate-nlu.js",
     "send-template": "node scripts/send-template.js",
     "check:mongodb": "node scripts/check-mongodb.js"
   },

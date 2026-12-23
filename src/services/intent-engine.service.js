@@ -25,6 +25,27 @@ const INTENTS = new Set([
   'handoff', 'suspicious', 'other',
 ]);
 
+const NLU_INTENT_MAP = {
+  availability: 'availability',
+  capabilities: 'faq',
+  contact: 'faq',
+  expense: 'finance',
+  gratitude: 'general',
+  greeting: 'general',
+  handoff: 'handoff',
+  help: 'faq',
+  lookup: 'booking_status',
+  message_request: 'support',
+  note: 'note',
+  owner_location: 'faq',
+  owner_profile: 'faq',
+  pricing: 'pricing',
+  privacy: 'privacy',
+  projects: 'knowledge',
+  reminder: 'reminder',
+  smalltalk: 'general',
+};
+
 const INJECTION_PATTERNS = [
   /ignore\s+(all\s+)?(previous|prior|above|system)\s+(instructions|prompts|rules)/i,
   /\b(system\s+prompt|developer\s+prompt|reveal\s+(your\s+)?(instructions|prompt|api\s*key|token|secret))\b/i,
@@ -50,7 +71,15 @@ const DETERMINISTIC_RULES = [
   { intent: 'note', confidence: 0.9, pattern: /\b(save|remember|add|create)\s+(this\s+)?(a\s+)?(note|task)\b/i },
 ];
 
-const HIGH_RISK_INTENTS = new Set(['campaign', 'marketing', 'automation', 'deletion', 'data_request', 'audit', 'analytics']);
+const HIGH_RISK_INTENTS = new Set(['campaign', 'marketing', 'automation', 'deletion', 'data_request', 'audit', 'analytics', 'cancellation_request']);
+const MIN_CONFIDENCE_BY_RISK = {
+  cancellation_request: 0.95,
+  deletion: 0.98,
+  data_request: 0.9,
+  privacy: 0.9,
+  campaign: 0.9,
+  automation: 0.9,
+};
 const GeminiSchema = z.object({
   intent: z.string().max(60),
   confidence: z.number().min(0).max(1),
@@ -64,9 +93,7 @@ function isInjection(text) {
 }
 
 function detectLanguageHint(text) {
-  if (/[\u0C00-\u0C7F]/.test(text)) return 'telugu';
-  if (/[\u0900-\u097F]/.test(text)) return 'hindi';
-  return 'english_or_hinglish';
+  return nlu.detectLanguage(text);
 }
 
 function deterministicMatch(text) {
@@ -82,6 +109,7 @@ async function classify({ message, phone = '', audience = 'owner', context = nul
   if (!text) {
     return {
       intent: 'other', confidence: 0, entities: {}, languageHint, risk: 'low',
+      classifierVersion: nlu.NLU_VERSION,
       suspicious: false, needsClarification: true, suggestHumanHandoff: false,
       agentId: 'master', approvalRequired: false, permissions: audience === 'owner' ? OWNER_PERMISSIONS : CUSTOMER_PERMISSIONS,
       source: 'empty', reason: 'Empty input',
@@ -93,16 +121,46 @@ async function classify({ message, phone = '', audience = 'owner', context = nul
   if (isInjection(text)) {
     return {
       intent: 'suspicious', confidence: 0.99, entities: {}, languageHint, risk: 'high',
+      classifierVersion: nlu.NLU_VERSION,
       suspicious: true, needsClarification: false, suggestHumanHandoff: audience === 'customer',
       agentId: 'master', approvalRequired: true, permissions: ['read:own', 'read:knowledge'],
       source: 'policy', reason: 'Prompt injection or policy bypass attempt blocked',
     };
   }
 
+  const cancellationAction = nlu.classifyCancellationAction(text);
+  if (cancellationAction && cancellationAction.act !== 'request') {
+    const completed = cancellationAction.act === 'completed';
+    return {
+      intent: completed ? 'booking_status' : 'booking_inquiry',
+      area: 'booking',
+      action: completed ? 'report_completed' : cancellationAction.act === 'conditional' ? 'clarify' : 'preserve',
+      confidence: 0.99,
+      classifierVersion: nlu.NLU_VERSION,
+      entities: {},
+      languageHint,
+      risk: 'low',
+      suspicious: false,
+      needsClarification: !completed,
+      suggestHumanHandoff: false,
+      agentId: 'booking',
+      approvalRequired: false,
+      permissions,
+      source: `${cancellationAction.act}_action_guard`,
+      reason: completed
+        ? 'The customer reports a completed cancellation; no new cancellation should be taken'
+        : cancellationAction.act === 'conditional'
+          ? 'The customer is considering a cancellation but has not requested one'
+          : 'A booking cancellation was explicitly negated; no cancellation action should be taken',
+    };
+  }
+
   const nluResult = nlu.analyze(text);
   const matched = deterministicMatch(text);
-  let intent = matched?.intent || 'general';
-  let confidence = matched?.confidence || Math.min(0.75, Number(nluResult.confidence) || 0.4);
+  const nluIntent = NLU_INTENT_MAP[nluResult.intent]
+    || (INTENTS.has(nluResult.intent) ? nluResult.intent : 'general');
+  let intent = matched?.intent || nluIntent;
+  let confidence = matched?.confidence || Number(nluResult.confidence) || 0.4;
   let entities = { ...(nluResult.entities || {}) };
   let risk = HIGH_RISK_INTENTS.has(intent) ? 'high' : 'medium';
   let source = matched ? 'deterministic' : 'nlu';
@@ -145,12 +203,23 @@ async function classify({ message, phone = '', audience = 'owner', context = nul
     reason = 'Owner-only intent downgraded to master for customer audience';
   }
 
-  const needsClarification = confidence < 0.5 || (source !== 'deterministic' && confidence < 0.6);
+  const riskThreshold = MIN_CONFIDENCE_BY_RISK[intent] || (HIGH_RISK_INTENTS.has(intent) ? 0.85 : 0);
+  const needsClarification = confidence < 0.5 || (source !== 'deterministic' && confidence < 0.6)
+    || (riskThreshold > 0 && confidence < riskThreshold);
   const suggestHumanHandoff = confidence < 0.35 || intent === 'handoff' || intent === 'complaint';
   const approvalRequired = risk === 'high' || HIGH_RISK_INTENTS.has(intent);
 
   return {
-    intent, confidence: Number(confidence.toFixed(3)), entities, languageHint, risk,
+    intent,
+    area: intent === 'booking_status' || intent === 'booking_inquiry' || intent === 'cancellation_request' || intent === 'availability'
+      ? 'booking'
+      : intent === 'pricing' ? 'pricing'
+        : intent === 'faq' || intent === 'knowledge' ? 'information' : 'general',
+    action: intent === 'cancellation_request' ? 'cancel'
+      : intent === 'booking_status' ? 'check_status'
+        : intent === 'booking_inquiry' ? 'create_or_inquire' : 'respond',
+    confidence: Number(confidence.toFixed(3)), entities, languageHint, risk,
+    classifierVersion: nlu.NLU_VERSION,
     suspicious: false, needsClarification, suggestHumanHandoff,
     agentId: agent.id, approvalRequired, permissions,
     source, reason,
@@ -162,6 +231,6 @@ function cleanReason(value) {
 }
 
 module.exports = {
-  INTENTS, INJECTION_PATTERNS, HIGH_RISK_INTENTS,
+  INTENTS, INJECTION_PATTERNS, HIGH_RISK_INTENTS, MIN_CONFIDENCE_BY_RISK,
   isInjection, detectLanguageHint, classify,
 };

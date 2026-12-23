@@ -1,4 +1,4 @@
-const { randomBytes } = require('crypto');
+const { createHash, randomBytes } = require('crypto');
 const mongo = require('./mongo');
 const { redactSensitiveText } = require('../utils/privacy');
 const { maskPhone } = require('../utils/format');
@@ -167,8 +167,33 @@ async function setBookingStatus(id, status, allowedFrom) {
   return result.matchedCount > 0;
 }
 
-async function createBookingRequest({ id, phone, name, contact, service, preferredDateTime }) {
+async function createBookingRequest({
+  id, phone, name, contact, service, preferredDateTime, preferredDateTimeAt, timeZone,
+  slotStates = {}, slotHistory = [], constraints = {},
+}) {
   requireMongo();
+  const safeSlotStates = Object.fromEntries(Object.entries(slotStates && typeof slotStates === 'object' && !Array.isArray(slotStates) ? slotStates : {})
+    .filter(([slot, state]) => ['service', 'date', 'time'].includes(slot) && state && typeof state === 'object')
+    .map(([slot, state]) => [slot, {
+      value: redactSensitiveText(String(state.value || '')).trim().slice(0, 300),
+      certainty: ['missing', 'tentative', 'confirmed'].includes(state.certainty) ? state.certainty : 'tentative',
+      source: 'customer',
+    }]));
+  const safeSlotHistory = (Array.isArray(slotHistory) ? slotHistory : []).slice(-12)
+    .filter((item) => item && ['service', 'date', 'time'].includes(item.slot))
+    .map((item) => ({
+      slot: item.slot,
+      from: redactSensitiveText(String(item.from || '')).slice(0, 300),
+      to: redactSensitiveText(String(item.to || '')).slice(0, 300),
+      at: Number.isFinite(Date.parse(item.at)) ? new Date(item.at) : new Date(),
+    }));
+  const weekdays = new Set(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']);
+  const safeConstraints = {
+    ...(Array.isArray(constraints?.dateRange) ? { dateRange: constraints.dateRange.slice(0, 2).map((value) => String(value).slice(0, 40)) } : {}),
+    ...(Array.isArray(constraints?.timeRange) ? { timeRange: constraints.timeRange.slice(0, 2).map((value) => String(value).slice(0, 20)) } : {}),
+    ...(typeof constraints?.timeWindow === 'string' ? { timeWindow: constraints.timeWindow.slice(0, 40) } : {}),
+    ...(Array.isArray(constraints?.excludedWeekdays) ? { excludedWeekdays: constraints.excludedWeekdays.filter((day) => weekdays.has(day)).slice(0, 7) } : {}),
+  };
   const now = new Date();
   const record = {
     _id: String(id || createId('BKG')),
@@ -177,6 +202,11 @@ async function createBookingRequest({ id, phone, name, contact, service, preferr
     contact: redactSensitiveText(contact).trim().slice(0, 120),
     service: redactSensitiveText(service).trim().slice(0, 300),
     preferred_date_time: redactSensitiveText(preferredDateTime).trim().slice(0, 300),
+    preferred_date_time_at: preferredDateTimeAt ? new Date(preferredDateTimeAt) : null,
+    time_zone: String(timeZone || '').slice(0, 80) || null,
+    slot_states: safeSlotStates,
+    slot_history: safeSlotHistory,
+    time_constraints: safeConstraints,
     status: 'pending_owner_confirmation',
     created_at: now,
     updated_at: now,
@@ -191,6 +221,10 @@ async function createBookingRequest({ id, phone, name, contact, service, preferr
     booking_id: record._id,
     service: record.service || undefined,
     preferred_date_time: record.preferred_date_time || undefined,
+    preferred_date_time_at: record.preferred_date_time_at || undefined,
+    time_zone: record.time_zone || undefined,
+    slot_states: record.slot_states,
+    time_constraints: record.time_constraints,
   }, { idempotencyKey: `booking:requested:${record._id}`, source: 'records' });
   return record;
 }
@@ -569,6 +603,10 @@ async function deleteUserData(phone) {
       database.collection('webhook_events').deleteMany({ sender }, { session }),
       database.collection('outbound_messages').deleteMany({ recipient: sender }, { session }),
       database.collection('unanswered_questions').deleteMany({ masked_phone: maskedPhone }, { session }),
+      database.collection('nlu_review_cases').deleteMany(
+        { phone_hash: createHash('sha256').update(sender).digest('hex') },
+        { session },
+      ),
       database.collection('conversation_memory').deleteOne({ _id: sender }, { session }),
       database.collection('sessions').deleteOne({ _id: sender }, { session }),
       database.collection('followups').deleteOne({ _id: sender }, { session }),

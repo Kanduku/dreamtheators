@@ -5,7 +5,7 @@ const ALL_COLLECTIONS = [
   // Legacy
   'whatsapp_contacts', 'messages', 'bookings', 'orders', 'saved_items',
   'user_preferences', 'human_handoffs', 'conversation_messages',
-  'unanswered_questions', 'approved_knowledge', 'conversation_memory',
+  'unanswered_questions', 'approved_knowledge', 'nlu_review_cases', 'conversation_memory',
   'sessions', 'followups', 'webhook_events', 'inbound_messages', 'outbound_messages',
   'reply_feedback', 'admin_expenses', 'admin_reminders', 'audit_logs',
   'owner_schedule', 'message_templates', 'scheduled_messages',

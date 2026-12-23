@@ -3,7 +3,7 @@ const config = require('../config');
 const COLLECTIONS = new Set([
   'messages', 'sessions', 'conversation_memory', 'rag_index',
   'webhook_events', 'dedupe_keys', 'inbound_messages', 'outbound_messages', 'followups',
-  'unanswered_questions', 'approved_knowledge', 'reply_feedback',
+  'unanswered_questions', 'approved_knowledge', 'reply_feedback', 'nlu_review_cases',
   'sender_locks', 'webhook_sequences', 'saved_items', 'user_preferences',
   'conversation_messages', 'orders', 'bookings', 'human_handoffs', 'admin_expenses', 'admin_reminders',
   'owner_schedule', 'whatsapp_contacts', 'whatsapp_campaigns', 'scheduled_messages', 'audit_logs', 'message_templates',
@@ -87,6 +87,8 @@ async function connect() {
         nextDatabase.collection('followups').createIndex({ status: 1, due_at: 1 }),
         nextDatabase.collection('sender_locks').createIndex({ lease_until: 1 }, { expireAfterSeconds: 0 }),
         nextDatabase.collection('unanswered_questions').createIndex({ status: 1, created_at: -1 }),
+        nextDatabase.collection('nlu_review_cases').createIndex({ expires_at: 1 }, { expireAfterSeconds: 0 }),
+        nextDatabase.collection('nlu_review_cases').createIndex({ status: 1, created_at: 1 }),
         nextDatabase.collection('approved_knowledge').createIndex({ normalized_question: 1 }, { unique: true }),
         nextDatabase.collection('saved_items').createIndex({ phone: 1, kind: 1, status: 1, created_at: -1 }),
         nextDatabase.collection('conversation_messages').createIndex({ phone: 1, created_at: -1 }),

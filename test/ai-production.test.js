@@ -9,6 +9,7 @@ const config = require('../src/config');
 const ai = require('../src/services/ai');
 const memory = require('../src/services/memory');
 const rag = require('../src/services/rag');
+const knowledge = require('../src/services/knowledge');
 
 test('Gemini replies in the user language and stores the validated reply', async () => {
   const originalFetch = global.fetch;
@@ -21,6 +22,7 @@ test('Gemini replies in the user language and stores the validated reply', async
   };
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-production-'));
   const generateCalls = [];
+  const generatePayloads = [];
   global.fetch = async (url, options) => {
     if (url.includes(':batchEmbedContents')) {
       const { requests } = JSON.parse(options.body);
@@ -36,7 +38,8 @@ test('Gemini replies in the user language and stores the validated reply', async
       };
     }
     generateCalls.push(url);
-    const reply = '{"reply":"नमस्ते, मैं आपकी मदद कर सकता हूं।"}';
+    generatePayloads.push(JSON.parse(options.body));
+    const reply = '{"reply":"नमस्ते, मैं आपकी मदद कर सकता हूं।","needsClarification":false,"suggestHumanHandoff":false,"reason":"answer"}';
     return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: reply }] } }] }) };
   };
   config.geminiApiKey = 'test-key';
@@ -49,13 +52,21 @@ test('Gemini replies in the user language and stores the validated reply', async
   rag._test.reset();
 
   try {
-    const reply = await ai.generateReply('नमस्ते, क्या आप मदद कर सकते हैं?', 'test-sender', { nlu: { intent: 'question' } });
+    const question = 'नमस्ते, क्या आप मदद कर सकते हैं?';
+    const reply = await ai.generateReply(question, 'test-sender', {
+      nlu: { intent: 'question', confidence: 0.76, sentiment: 'neutral', topics: ['help', 'conversation'] },
+    });
     assert.equal(reply, 'नमस्ते, मैं आपकी मदद कर सकता हूं।');
     assert.equal(generateCalls.length, 1);
     assert.ok(generateCalls.every((url) => url.endsWith('/gemini-3.6-flash:generateContent')));
+    assert.match(generatePayloads[0].system_instruction.parts[0].text, /topics=help, conversation/);
+    await ai.generateReply('Why?', 'test-sender', { nlu: { intent: 'question' } });
+    assert.ok(generatePayloads[1].contents.some((item) => item.role === 'user' && item.parts[0].text === question));
+    assert.ok(generatePayloads[1].contents.some((item) => item.role === 'model' && item.parts[0].text === reply));
     const history = ai._test.getHistory('test-sender');
     assert.ok(history.length > 0);
     assert.ok(history.some((item) => item.role === 'assistant' && /[\u0900-\u097F]/.test(item.content)));
+    assert.ok(history.some((item) => item.role === 'user' && item.content === question));
   } finally {
     global.fetch = originalFetch;
     config.geminiApiKey = original.apiKey;
@@ -64,6 +75,61 @@ test('Gemini replies in the user language and stores the validated reply', async
     config.dataDir = original.dataDir;
     config.mongoUri = original.mongoUri;
     ai._test.clearHistory('test-sender');
+    memory._test.reset();
+    rag._test.reset();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Gemini answer survives unavailable optional context and memory services', async () => {
+  const original = {
+    fetch: global.fetch,
+    apiKey: config.geminiApiKey,
+    model: config.geminiModel,
+    enabled: config.aiEnabled,
+    dataDir: config.dataDir,
+    mongoUri: config.mongoUri,
+    memoryGet: memory.get,
+    memorySet: memory.set,
+    ragRetrieve: rag.retrieve,
+    approvedContext: knowledge.approvedContext,
+  };
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-context-failures-'));
+  let generationCalls = 0;
+  global.fetch = async () => {
+    generationCalls += 1;
+    return {
+      ok: true,
+      json: async () => ({ candidates: [{ content: { parts: [{ text: '{"reply":"I can help with that.","needsClarification":false,"suggestHumanHandoff":false,"reason":"answer"}' }] } }] }),
+    };
+  };
+  config.geminiApiKey = 'test-key';
+  config.geminiModel = 'gemini-3.6-flash';
+  config.aiEnabled = true;
+  config.dataDir = dataDir;
+  config.mongoUri = '';
+  memory.get = async () => { throw Object.assign(new Error('memory unavailable'), { code: 'MEMORY_UNAVAILABLE' }); };
+  memory.set = async () => { throw Object.assign(new Error('memory unavailable'), { code: 'MEMORY_UNAVAILABLE' }); };
+  rag.retrieve = async () => { throw Object.assign(new Error('RAG unavailable'), { code: 'RAG_UNAVAILABLE' }); };
+  knowledge.approvedContext = async () => { throw Object.assign(new Error('knowledge unavailable'), { code: 'KNOWLEDGE_UNAVAILABLE' }); };
+  ai._test.clearHistory('context-failures');
+
+  try {
+    const reply = await ai.generateReply('Can you help?', 'context-failures');
+    assert.equal(reply, 'I can help with that.');
+    assert.equal(generationCalls, 1);
+  } finally {
+    global.fetch = original.fetch;
+    config.geminiApiKey = original.apiKey;
+    config.geminiModel = original.model;
+    config.aiEnabled = original.enabled;
+    config.dataDir = original.dataDir;
+    config.mongoUri = original.mongoUri;
+    memory.get = original.memoryGet;
+    memory.set = original.memorySet;
+    rag.retrieve = original.ragRetrieve;
+    knowledge.approvedContext = original.approvedContext;
+    ai._test.clearHistory('context-failures');
     memory._test.reset();
     rag._test.reset();
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -81,7 +147,7 @@ test('non-English output is accepted without forced translation', async () => {
       const { requests } = JSON.parse(options.body);
       return { ok: true, json: async () => ({ embeddings: requests.map(() => ({ values: Array(768).fill(0).map((_, i) => i === 0 ? 1 : 0) })) }) };
     }
-    const reply = '{"reply":"मुझे बताइए कि मैं कैसे मदद कर सकता हूं।"}';
+    const reply = '{"reply":"मुझे बताइए कि मैं कैसे मदद कर सकता हूं।","needsClarification":false,"suggestHumanHandoff":false,"reason":"answer"}';
     return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: reply }] } }] }) };
   };
   config.geminiApiKey = 'test-key';

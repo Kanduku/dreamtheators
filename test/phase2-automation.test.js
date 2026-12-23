@@ -332,7 +332,15 @@ test('parallel branches, logic variables, delays, and run controls work together
 test('legacy operations publish typed events without changing their results', async () => {
   await withMock(async () => {
     await records.upsertContact({ phone: '919876543210', name: 'Asha', consent: true, tags: ['vip'] });
-    const booking = await records.createBookingRequest({ phone: '919876543210', service: 'Portrait', preferredDateTime: 'Tomorrow' });
+    const booking = await records.createBookingRequest({
+      phone: '919876543210',
+      service: 'Portrait',
+      preferredDateTime: 'Tomorrow at 5pm',
+      preferredDateTimeAt: '2027-01-01T11:30:00.000Z',
+      timeZone: 'Asia/Kolkata',
+    });
+    assert.equal(booking.preferred_date_time_at.toISOString(), '2027-01-01T11:30:00.000Z');
+    assert.equal(booking.time_zone, 'Asia/Kolkata');
     assert.equal(await records.setBookingStatus(booking._id, 'confirmed', ['pending_owner_confirmation']), true);
     assert.equal(await records.optOutContact('919876543210', 'test'), true);
     await knowledge.recordUnanswered({ phone: '919876543210', text: 'Do you do outdoor shoots?' });
@@ -344,6 +352,49 @@ test('legacy operations publish typed events without changing their results', as
     assert.ok(names.includes('booking.confirmed'));
     assert.ok(names.includes('consent.revoked'));
     assert.ok(names.includes('message.unanswered'));
+  });
+});
+
+test('NLU review cases redact identifiers, expire, accept owner labels, and follow user deletion', async () => {
+  await withMock(async () => {
+    const phone = '919876543210';
+    const id = await knowledge.recordNluReview({
+      phone,
+      text: 'My name is Alex, please call +91 98765 43210 or email person@example.com about my booking',
+      baseline: { intent: 'other', confidence: 0.35 },
+      candidate: { intent: 'appointment_request', confidence: 0.82 },
+    });
+    const [row] = await knowledge.listNluReviews();
+    assert.equal(row._id, id);
+    assert.match(row.redacted_text, /\[phone\]/);
+    assert.match(row.redacted_text, /\[email\]/);
+    assert.match(row.redacted_text, /\[name\]/);
+    assert.doesNotMatch(row.redacted_text, /98765|person@example\.com/);
+    assert.ok(row.expires_at > new Date());
+
+    await knowledge.labelNluReview(id, 'appointment_request', phone);
+    assert.deepEqual(await knowledge.listNluReviews(), []);
+    const reviewCollection = await mongo.collection('nlu_review_cases');
+    const review = await reviewCollection.findOne({ _id: id });
+    assert.equal(review.status, 'reviewed');
+    assert.equal(review.reviewed_intent, 'appointment_request');
+
+    const secondId = await knowledge.recordNluReview({
+      phone,
+      text: 'Where are you based?',
+      baseline: { intent: 'question', confidence: 0.76 },
+      candidate: { intent: 'owner_location', confidence: 0.93 },
+    });
+    const unrelatedId = await knowledge.recordNluReview({
+      phone: '919123456789',
+      text: 'How much does it cost?',
+      baseline: { intent: 'question', confidence: 0.76 },
+      candidate: { intent: 'pricing', confidence: 0.91 },
+    });
+    await records.deleteUserData(phone);
+    assert.equal(await reviewCollection.findOne({ _id: secondId }), null);
+    assert.equal(await reviewCollection.findOne({ _id: id }), null);
+    assert.ok(await reviewCollection.findOne({ _id: unrelatedId }));
   });
 });
 

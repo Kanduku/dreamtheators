@@ -119,7 +119,9 @@ function createDocuments() {
     ['Owner name', PROFILE.ownerName],
     ['Owner profile', PROFILE.about],
     ['Owner role', PROFILE.role],
-    ['Location', PROFILE.location],
+    ['Location', /^india$/i.test(String(PROFILE.location || '').trim())
+      ? 'India (country-level only; no city or live location is specified)'
+      : PROFILE.location],
     ['Availability', PROFILE.availability],
     ['Email', PROFILE.contact?.email],
     ['Phone', PROFILE.contact?.phone],
@@ -282,7 +284,7 @@ async function getIndex(documents = createDocuments()) {
 }
 
 function tokenize(text) {
-  return String(text || '').toLowerCase().match(/[a-z0-9]+/g) || [];
+  return String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
 }
 
 function lexicalRank(query, documents) {
@@ -334,7 +336,8 @@ async function retrieve(query) {
     if (config.geminiApiKey && documents.every((doc) => validVector(doc.vector))) {
       const [queryVector] = await embedBatch([`Represent this question for retrieving relevant owner and knowledge-base information: ${String(query || '').slice(0, 1200)}`], 'QUESTION_ANSWERING');
       const ranked = vectorRank(queryVector, documents);
-      return formatResults(ranked, 'semantic');
+      if (ranked.length) return formatResults(ranked, 'semantic');
+      return formatResults(lexicalRank(query, documents), 'lexical');
     }
   } catch (err) {
     logger.warn({ err: err.name, status: err.status, code: err.code }, 'rag.semantic_search_failed');
@@ -360,7 +363,7 @@ module.exports = {
   retrieve,
   embedTexts: embedBatch,
   _test: {
-    createDocuments, chunkText, fingerprint, validVector, lexicalRank,
+    createDocuments, chunkText, fingerprint, validVector, tokenize, lexicalRank,
     vectorRank, cosineSimilarity, formatResults, EMBEDDING_MODEL,
     EMBEDDING_DIMENSIONS, CHUNK_CHARS, CHUNK_OVERLAP, MIN_SIMILARITY,
     reset: resetForTests,

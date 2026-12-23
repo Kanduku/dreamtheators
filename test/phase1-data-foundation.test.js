@@ -111,7 +111,7 @@ const COLLECTION_NAMES = [
   'data_export_requests', 'data_deletion_requests', 'system_settings',
   'whatsapp_contacts', 'messages', 'bookings', 'orders', 'saved_items',
   'user_preferences', 'human_handoffs', 'conversation_messages',
-  'unanswered_questions', 'conversation_memory', 'sessions', 'followups',
+  'unanswered_questions', 'nlu_review_cases', 'conversation_memory', 'sessions', 'followups',
   'webhook_events', 'outbound_messages', 'reply_feedback', 'admin_expenses',
   'admin_reminders', 'audit_logs', 'owner_schedule',
 ];

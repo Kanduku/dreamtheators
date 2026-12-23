@@ -8,6 +8,7 @@ const metrics = require('./metrics');
 const C = require('../data/content');
 const ai = require('./ai');
 const nlu = require('./nlu');
+const intentEngine = require('./intent-engine.service');
 const followup = require('./followup');
 const memory = require('./memory');
 const knowledge = require('./knowledge');
@@ -24,6 +25,7 @@ const waLimit = createLimiter(config.waSendConcurrency);
 const currentUserText = new Map();
 const localHandoffs = new Set();
 const fallbackPrompts = new Map();
+const localConversationHistory = new Map();
 
 async function generateReplyLimited(text, from, opts) { return aiLimit(() => ai.generateReply(text, from, opts)); }
 async function safeSendLimited(to, body) { return waLimit(() => safeSend(to, body)); }
@@ -33,6 +35,8 @@ const MAX_MESSAGE_LEN = 1000;
 const MAX_CONTACT_LEN = 120;
 const CURRENT_TEXT_TTL_MS = 10 * 60 * 1000;
 const FALLBACK_PROMPT_TTL_MS = 60 * 60 * 1000;
+const LOCAL_CONVERSATION_TTL_MS = 60 * 60 * 1000;
+const LOCAL_CONVERSATION_MAX_TURNS = 12;
 
 // In-process rate limit; durable sender ordering is enforced by the Mongo queue worker.
 const RATE_WINDOW_MS = 60 * 1000;
@@ -71,7 +75,38 @@ function isFallbackDecline(text) {
   return /^(?:no|nope|nah|no thanks|no thank you|not now|nothing|i(?:'m| am) good|that's all|that is all|never mind|nevermind|ledu|vaddu|oddu)[!. ]*$/i.test(String(text || '').trim());
 }
 
-function rememberFallbackPrompt(phone) {
+function isFallbackExplanationRequest(text) {
+  return /^(?:why|why not|what happened|why can(?:not|'t) you answer|why don't you know|enduku|yenduku|enduku ala)[?!. ]*$/i.test(String(text || '').trim());
+}
+
+function isGreetingEcho(text) {
+  return /^(?:hi|hello|hey)[!. ,]+how can i help\??(?:\s|$)/i.test(nlu.normalizeText(text));
+}
+
+function fallbackFingerprint(text) {
+  const stopWords = new Set(['the', 'and', 'for', 'with', 'what', 'when', 'where', 'which', 'who', 'how', 'are', 'is', 'was', 'do', 'does', 'can', 'could', 'would', 'you', 'your', 'this', 'that', 'about', 'please', 'tell', 'me', 'now']);
+  return [...new Set(nlu.tokenize(text).filter((token) => token.length > 2 && !stopWords.has(token)))].slice(0, 16).sort();
+}
+
+function fallbackSimilarity(left, right) {
+  if (!left.length || !right.length) return 0;
+  if (left.join('|') === right.join('|')) return 1;
+  const rightSet = new Set(right);
+  const overlap = left.filter((token) => rightSet.has(token)).length;
+  if (overlap < 2) return 0;
+  return overlap / (left.length + right.length - overlap);
+}
+
+function fallbackPromptCount(phone, text, now = Date.now()) {
+  const previous = fallbackPrompts.get(String(phone));
+  const fingerprint = fallbackFingerprint(text);
+  return previous && now - previous.ts <= FALLBACK_PROMPT_TTL_MS
+    && fallbackSimilarity(previous.fingerprint || [], fingerprint) >= 0.45
+    ? previous.count + 1
+    : 1;
+}
+
+function rememberFallbackPrompt(phone, text) {
   const now = Date.now();
   for (const [key, value] of fallbackPrompts) {
     if (now - value.ts > FALLBACK_PROMPT_TTL_MS) fallbackPrompts.delete(key);
@@ -80,7 +115,11 @@ function rememberFallbackPrompt(phone) {
     const oldest = [...fallbackPrompts.entries()].sort((a, b) => a[1].ts - b[1].ts);
     for (const [key] of oldest.slice(0, fallbackPrompts.size - 1999)) fallbackPrompts.delete(key);
   }
-  fallbackPrompts.set(String(phone), { ts: now });
+  const key = String(phone);
+  const fingerprint = fallbackFingerprint(text);
+  const count = fallbackPromptCount(key, text, now);
+  fallbackPrompts.set(key, { ts: now, fingerprint, count });
+  return count;
 }
 
 function isOwner(from) {
@@ -407,11 +446,45 @@ async function safeList(to, options) {
 }
 
 async function logConversationSafely(phone, role, text) {
+  const key = String(phone);
+  const now = Date.now();
+  const retained = (localConversationHistory.get(key) || [])
+    .filter((turn) => now - turn.createdAt <= LOCAL_CONVERSATION_TTL_MS);
+  retained.push({ role, text: redactSensitiveText(String(text || '')).slice(0, 1200), createdAt: now });
+  localConversationHistory.set(key, retained.slice(-LOCAL_CONVERSATION_MAX_TURNS));
+  if (localConversationHistory.size > 3000) {
+    for (const [historyPhone, turns] of localConversationHistory) {
+      if (!turns.length || now - turns[turns.length - 1].createdAt > LOCAL_CONVERSATION_TTL_MS) {
+        localConversationHistory.delete(historyPhone);
+      }
+    }
+    if (localConversationHistory.size > 3000) {
+      localConversationHistory.delete(localConversationHistory.keys().next().value);
+    }
+  }
   try {
     await records.recordConversation(phone, role, text);
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'conversation.persist_failed');
   }
+}
+
+function localConversationContext(phone, currentText = '') {
+  const key = String(phone);
+  const now = Date.now();
+  const turns = (localConversationHistory.get(key) || [])
+    .filter((turn) => now - turn.createdAt <= LOCAL_CONVERSATION_TTL_MS);
+  if (!turns.length) {
+    localConversationHistory.delete(key);
+    return '';
+  }
+  const latest = turns[turns.length - 1];
+  const current = redactSensitiveText(String(currentText || '')).slice(0, 1200);
+  if (latest.role === 'user' && latest.text === current) turns.pop();
+  return turns
+    .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.text}`)
+    .join('\n')
+    .slice(-2500);
 }
 
 async function setCurrentUserText(phone, text) {
@@ -574,23 +647,27 @@ function splitReminderTask(text) {
 
 function containsDateTime(text) {
   const source = String(text || '');
-  const hasDate = /\b(today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/i.test(source);
+  const hasDate = /\b(today|tomorrow|this\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/i.test(source);
   const hasTime = /\b(?:at\s*)?(?:[01]?\d|2[0-3])(?::[0-5]\d)?\s*(?:am|pm)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/i.test(source);
   return hasDate && hasTime;
 }
 
 function extractAppointmentDateTime(text) {
   const source = String(text || '');
-  const date = source.match(/\b(?:today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo|on\s+\d{4}-\d{1,2}-\d{1,2}|on\s+\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/i);
+  const date = source.match(/\b(?:today|tomorrow|this\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|hoy|mañana|kal|aaj|lunes|martes|miércoles|jueves|viernes|sábado|domingo|on\s+\d{4}-\d{1,2}-\d{1,2}|on\s+\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b/i);
   const time = source.match(/\b(?:at\s*)?(?:[01]?\d|2[0-3])(?::[0-5]\d)?\s*(?:am|pm)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/i);
   if (!date || !time) return '';
   return `${date[0].replace(/^on\s+/i, '')} at ${time[0].replace(/^at\s*/i, '')}`;
 }
 
 function serviceFromRequest(text) {
-  return String(text || '')
-    .replace(/\b(?:i|want|would|like|to|reservar|agendar|cita|reuni[oó]n)\b/gi, ' ')
-    .replace(/\b(?:please|can you|could you|book|schedule|arrange|request|make|fix|set up|an?|appointment|meeting|call|for|me|the|owner|at|time|tome|date|day|slot|slots|available)\b/gi, ' ')
+  const normalized = nlu.normalizeText(text);
+  const configured = [...C.PROFILE.services, ...C.PROFILE.packages]
+    .find((term) => new RegExp(`(?<![\\p{L}\\p{N}])${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu').test(normalized));
+  if (configured) return configured;
+  return normalized
+    .replace(/\b(?:i|you|want|would|like|to|reservar|agendar|cita|reuni[oó]n|what|does|it|cost|price|pricing|how|much|and|can|could|is)\b/gi, ' ')
+    .replace(/\b(?:please|can you|could you|book|schedule|arrange|request|make|fix|set up|an?|appointment|meeting|call|for|me|the|owner|at|time|tome|date|day|slot|slots|available|between|from|through|except|excluding|other than|not on|morning|afternoon|evening|night|after lunch|early|late)\b/gi, ' ')
     .replace(/\b(?:today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{4}-\d{1,2}-\d{1,2})\b/gi, ' ')
     .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
     .replace(/\s+/g, ' ')
@@ -675,6 +752,25 @@ async function handleUrgentHandoff(to, text) {
   return 'urgent_handoff';
 }
 
+async function compareNluShadow(to, text, baseline, activeFlow) {
+  const candidate = nlu.analyzeCandidate(text, { activeFlow });
+  metrics.inc('nluShadowComparisons');
+  const disagreement = candidate.intent !== baseline.intent;
+  if (disagreement) metrics.inc('nluShadowDisagreements');
+  const reviewable = disagreement || baseline.confidence < 0.6 || candidate.confidence < 0.6;
+  const sampleKey = `${new Date().toISOString().slice(0, 10)}:${nlu.normalizeText(text).toLowerCase()}`;
+  const sampled = Number.parseInt(createHash('sha256').update(sampleKey).digest('hex').slice(0, 8), 16) % 4 === 0;
+  if (reviewable && sampled) {
+    try {
+      const id = await knowledge.recordNluReview({ phone: to, text, baseline, candidate });
+      if (id) metrics.inc('nluReviewQueued');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'nlu.review_case_queue_failed');
+    }
+  }
+  return candidate;
+}
+
 function profileValue(value) {
   const text = String(value || '').trim();
   return text && !/(your name|your@email|your-website|yourname|example\.com|x{3,}|project one|project two|short description|usually replies within a few hours)/i.test(text)
@@ -689,8 +785,23 @@ function ownerLabel() {
 function faqDirectReply(text) {
   const t = nlu.normalizeText(text).toLowerCase();
   if (!t) return null;
+  if (isGreetingEcho(t)) {
+    return 'I’m here to help. What would you like to know? You can ask about the owner’s listed location, work, projects, or contact details.';
+  }
+  if (/^(?:no|nope|nah|no thanks|no thank you|not now|nothing|i(?:'m| am) good|that's all|that is all|never mind|nevermind|ledu|vaddu|oddu|లేదు|వద్దు)[!. ]*$/iu.test(t)) {
+    return 'Okay, I’ll leave it there. Let me know if you need anything else.';
+  }
+  if (/^(?:ok|okay|kk|k|got it|sure|sare|avunu|సరే|అవును)[!. ]*$/iu.test(t)) {
+    return 'Got it. What can I help you with?';
+  }
+  if (/^(?:enti(?:\s+bro)?|em(?:\s+antunav)?|emiti(?:\s+bro)?|what'?s up|how are you|ఏంటి)[?!. ]*$/iu.test(t)) {
+    return 'I’m here and ready to help. What would you like to know?';
+  }
   if (/^(hi|hello|hey|good morning|good afternoon|good evening)( there)?[!. ]*$/.test(t)) {
-    return "Hi! How can I help? You can ask about the owner's work, projects, or contact details.";
+    return 'Hi! What would you like to know? You can ask about the owner’s listed location, work, projects, or contact details.';
+  }
+  if (/^(?:namaskaram|namaste|నమస్కారం)[!. ]*$/iu.test(t)) {
+    return 'Namaskaram! What would you like to know? You can ask about the owner’s work, projects, or contact details.';
   }
   if (/^(name|your name|what('s| is) your name|who are you|who is this)[?!. ]*$/.test(t)) {
     return `I’m here to help on behalf of ${ownerLabel()}. You can ask about their work, projects, or contact details, or I can pass a message along.`;
@@ -726,12 +837,21 @@ function faqDirectReply(text) {
     return "I answer questions about the owner's work, projects, and contact details; I can pass along a message; and I can collect appointment requests. For an appointment, send your preferred date and time — the owner must confirm it. What would help?";
   }
   if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
-  if (/^(?:where are you|where is the owner|where are you located|what is your location|where do you live)[?!. ]*$/i.test(t)) {
+  if (/\b(?:where are you(?:\s+(?:located|based))?|where is the owner)\s+(?:right\s+)?now\b|\b(?:your|the owner's)\s+live location\b/i.test(t)) {
+    const location = profileValue(C.PROFILE.location);
+    return location
+      ? `I can’t see the owner’s live location. Their profile lists ${location}; no city or live location is available.`
+      : 'I can’t see the owner’s live location, and no confirmed profile location is available.';
+  }
+  const locationQuestion = t.replace(/[?!.]+$/g, '').replace(/\s+(?:right\s+)?(?:now|ippudu)$/i, '').trim();
+  if (/^(?:where are you|where is the owner|where are you located|where are you based|what is your location|where do you live)$/.test(locationQuestion)
+    || /^(?:(?:meeru|nuvvu|nuv)\s+)?(?:ekkad\s*(?:unnaru|unaru|unnav|unav)|ekkad(?:a|i)(?:\s*(?:unnaru|unaru|unnav|unav))?)$/.test(locationQuestion)
+    || /^(?:మీరు\s*)?ఎక్కడ(?:\s*(?:ఉన్నారు|ఉన్నావు))?$/u.test(locationQuestion)) {
     const location = profileValue(C.PROFILE.location);
     if (!location) return 'I don’t have confirmed location details to share. I can pass a question to the owner.';
     return /^india$/i.test(location)
-      ? 'The listed location is India; no city is specified.'
-      : `The owner is based in ${location}.`;
+      ? 'The owner’s profile lists India; no city or live location is available.'
+      : `The owner’s profile lists ${location}; I don’t have their live location.`;
   }
   if (/\b(phone|mobile|contact number)\b/.test(t) && t.length < 70) {
     const phone = profileValue(C.PROFILE.contact.phone);
@@ -917,7 +1037,8 @@ async function handleRecordRequest(to, text) {
   const cancelBookingMatch = source.match(/\b(?:cancel|cancelar)\s+(?:my\s+)?(?:booking|reserva)(?:\s+(?:id|number|reference))?\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{2,})/i);
   const cancelBookingId = cancelBookingMatch && !/^(please|my|booking|reserva)$/i.test(cancelBookingMatch[1]) ? cancelBookingMatch[1] : '';
   if (!cancelBookingId && /\b(?:cancel|cancelar)\s+(?:my\s+)?(?:booking|reserva)\b/i.test(source)) {
-    await safeSend(to, 'What is your booking reference?');
+    await sessions.set(to, { step: 'booking_cancel_reference', data: {}, ts: Date.now() });
+    await safeSend(to, 'What is your booking reference? I will ask you to confirm before changing its status.');
     return true;
   }
   if (cancelBookingId) {
@@ -986,8 +1107,143 @@ function expenseDescription(text) {
 }
 
 function reminderDateHint(text) {
-  const match = String(text || '').match(/\b(?:today|tomorrow|on\s+\d{4}-\d{1,2}-\d{1,2}|on\s+\d{1,2}[/-]\d{1,2}[/-]\d{4}|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/i);
-  return match ? match[0] : '';
+  return nlu.extractTemporalSlots(text).datePhrase;
+}
+
+function appointmentDateTimeInput(text, fallbackDate = '') {
+  const temporal = nlu.extractTemporalSlots(text);
+  temporal.ambiguousHour = String(text || '').match(/\bat\s+([1-9]|1[0-2])\b/i)?.[1] || '';
+  const date = temporal.datePhrase || fallbackDate;
+  const dateTimeText = [date, temporal.timePhrase].filter(Boolean).join(' at ');
+  return { temporal, date, dateTimeText };
+}
+
+function businessLocalDate(date) {
+  if (!date) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: config.businessTz, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date(date));
+  const value = (type) => parts.find((part) => part.type === type)?.value;
+  return `${value('year')}-${value('month')}-${value('day')}`;
+}
+
+function businessWeekday(date) {
+  return new Intl.DateTimeFormat('en-US', { weekday: 'long', timeZone: config.businessTz }).format(date).toLowerCase();
+}
+
+function dateWithinWeekdayRange(date, range) {
+  if (!Array.isArray(range) || range.length !== 2) return true;
+  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  const start = days.indexOf(String(range[0]).replace(/^(?:this|next)\s+/i, '').toLowerCase());
+  const end = days.indexOf(String(range[1]).replace(/^(?:this|next)\s+/i, '').toLowerCase());
+  const selected = days.indexOf(businessWeekday(date));
+  if (start < 0 || end < 0 || selected < 0) return true;
+  const span = (end - start + 7) % 7;
+  const offset = (selected - start + 7) % 7;
+  return offset <= span;
+}
+
+function timeRangeContains(date, range, selectedTime) {
+  if (!Array.isArray(range) || range.length !== 2) return true;
+  const selectedSuffix = String(selectedTime || '').match(/(am|pm)\s*$/i)?.[1]?.toLowerCase() || '';
+  const suffix = (String(range[0]).match(/(am|pm)\s*$/i)?.[1]
+    || String(range[1]).match(/(am|pm)\s*$/i)?.[1]
+    || selectedSuffix).toLowerCase();
+  const toMinutes = (value) => {
+    const match = String(value).match(/^([01]?\d|2[0-3])(?::([0-5]\d))?\s*(am|pm)?$/i);
+    if (!match) return null;
+    let hour = Number(match[1]);
+    const meridiem = (match[3] || suffix).toLowerCase();
+    if (meridiem) {
+      if (hour < 1 || hour > 12) return null;
+      hour = hour % 12 + (meridiem === 'pm' ? 12 : 0);
+    }
+    return hour * 60 + Number(match[2] || 0);
+  };
+  const start = toMinutes(range[0]);
+  const end = toMinutes(range[1]);
+  if (start === null || end === null || !suffix) return true;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: config.businessTz, hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(date);
+  const hour = Number(parts.find((part) => part.type === 'hour')?.value) % 24;
+  const minute = Number(parts.find((part) => part.type === 'minute')?.value);
+  const selected = hour * 60 + minute;
+  return start <= end ? selected >= start && selected <= end : selected >= start || selected <= end;
+}
+
+function updateAppointmentSlotStates(data, parsed, dueAt = null) {
+  data.slotStates = {
+    service: { value: '', certainty: 'missing', source: 'customer' },
+    date: { value: '', certainty: 'missing', source: 'customer' },
+    time: { value: '', certainty: 'missing', source: 'customer' },
+    ...(data.slotStates || {}),
+  };
+  data.slotHistory ||= [];
+  const { temporal } = parsed;
+  const update = (slot, value, certainty, explicitlyUpdated) => {
+    if (!value) return;
+    const previous = data.slotStates[slot];
+    if (temporal.correction && explicitlyUpdated && previous?.value && previous.value !== value) {
+      data.slotHistory.push({ slot, from: previous.value, to: value, at: new Date().toISOString() });
+      data.slotHistory = data.slotHistory.slice(-12);
+    }
+    data.slotStates[slot] = { value, certainty, source: 'customer' };
+  };
+  if (data.service) update('service', data.service, 'confirmed', false);
+  update('date', temporal.datePhrase || parsed.date || data.dateHint, temporal.dateAmbiguous || temporal.dateRange?.length ? 'tentative' : dueAt || temporal.hasDate ? 'confirmed' : 'tentative', Boolean(temporal.correctedDate || temporal.hasDate));
+  update('time', temporal.timePhrase || (temporal.timeRange?.length ? temporal.timeRange.join('–') : temporal.timeWindow), temporal.hasTime && !temporal.timeAmbiguous ? 'confirmed' : 'tentative', Boolean(temporal.correctedTime || temporal.hasTime));
+  data.constraints ||= {};
+  if (temporal.dateRange?.length) data.constraints.dateRange = temporal.dateRange;
+  if (temporal.timeRange?.length) data.constraints.timeRange = temporal.timeRange;
+  if (temporal.timeWindow) data.constraints.timeWindow = temporal.timeWindow;
+  if (temporal.excludedWeekdays?.length) {
+    data.constraints.excludedWeekdays = [...new Set([...(data.constraints.excludedWeekdays || []), ...temporal.excludedWeekdays])];
+  }
+}
+
+function appointmentDetailsPrompt(data, temporal = {}) {
+  const serviceQuestion = data.service ? '' : 'What service or meeting is this for, and ';
+  const dateRange = temporal.dateRange?.length ? temporal.dateRange : data.constraints?.dateRange || [];
+  const timeRange = temporal.timeRange?.length ? temporal.timeRange : data.constraints?.timeRange || [];
+  const timeWindow = temporal.timeWindow || data.constraints?.timeWindow || '';
+  if (data.dateAmbiguous || temporal.dateAmbiguous) {
+    const day = String(data.dateHint || temporal.datePhrase || '').replace(/^(?:on\s+)/i, '');
+    return `${serviceQuestion}do you mean this ${day} or next ${day}?`;
+  }
+  if (temporal.timeAmbiguous) {
+    const hour = temporal.ambiguousHour || String(data.initialRequest || '').match(/\bat\s+([1-9]|1[0-2])\b/i)?.[1];
+    return data.dateHint
+      ? `${serviceQuestion}did you mean ${hour || 'that time'} AM or PM for ${data.dateHint}?`
+      : `${serviceQuestion}which future day should I use, and did you mean ${hour || 'that time'} AM or PM?`;
+  }
+  if (dateRange.length && !temporal.hasDate) {
+    return `${serviceQuestion}which specific day between ${dateRange[0]} and ${dateRange[1]} would you prefer?`;
+  }
+  if (timeRange.length && !temporal.hasTime) {
+    const dayQuestion = data.dateHint ? '' : 'which future day, and ';
+    return `${serviceQuestion}${dayQuestion}what exact time in your ${timeRange[0]}–${timeRange[1]} range works? Please include AM or PM.`;
+  }
+  if (timeWindow && !temporal.hasTime) {
+    const dayQuestion = data.dateHint ? '' : 'which future day, and ';
+    return `${serviceQuestion}${dayQuestion}what exact time during the ${timeWindow} would work? Please include AM or PM.`;
+  }
+  if (data.dateHint) {
+    return `${serviceQuestion}what time would work for ${data.dateHint}? Include AM or PM, for example 5pm. The date and time will be interpreted in ${config.businessTz}; the owner will confirm availability.`;
+  }
+  return `${serviceQuestion}what future date and time would you prefer? Include AM or PM, for example Friday at 5pm. The date will be interpreted in ${config.businessTz}; the owner will confirm availability.`;
+}
+
+function pricingAnswer() {
+  const pricing = C.PROFILE.pricing;
+  if (typeof pricing === 'string' && pricing.trim()) return `For pricing: ${pricing.trim()}`;
+  if (pricing && typeof pricing === 'object') return `For pricing, I have this configured information: ${JSON.stringify(pricing).slice(0, 500)}`;
+  return 'I don’t have verified pricing details to quote, so I won’t guess.';
+}
+
+async function askAppointmentClarification(to, text) {
+  metrics.inc('nluClarifications');
+  return safeSend(to, text);
 }
 
 async function saveOwnerExpense(to, expense) {
@@ -1146,9 +1402,23 @@ async function handleAdminRequest(to, text) {
 }
 
 async function handleFreeform(to, text, options = {}) {
+  if (intentEngine.isInjection(text)) {
+    await safeSend(to, 'I can’t help bypass privacy, security, or approval safeguards. Ask me a normal question or type “message” to contact the owner.', { localize: false });
+    return 'policy_refusal';
+  }
   if (await handleRecordRequest(to, text)) return 'record_request';
 
-  const approved = await knowledge.findApproved(text);
+  if (isGreetingEcho(text)) {
+    await safeSend(to, faqDirectReply(text));
+    return 'faq_direct';
+  }
+
+  let approved = null;
+  try {
+    approved = await knowledge.findApproved(text);
+  } catch (err) {
+    logger.warn({ err: err.name, code: err.code }, 'knowledge.approved_lookup_failed');
+  }
   if (approved?.answer) {
     await safeSend(to, approved.answer);
     return 'approved_knowledge';
@@ -1160,6 +1430,30 @@ async function handleFreeform(to, text, options = {}) {
     return 'faq_direct';
   }
 
+  let replyOptions = options;
+  if (config.aiEnabled && config.geminiApiKey && options.nlu && options.nlu.confidence < 0.6) {
+    try {
+      const intentClassification = await intentEngine.classify({
+        message: text,
+        phone: to,
+        audience: 'customer',
+      });
+      if (intentClassification.suspicious) {
+        await safeSend(to, 'I can’t help bypass privacy, security, or approval safeguards. Ask me a normal question or type “message” to contact the owner.', { localize: false });
+        return 'policy_refusal';
+      }
+      replyOptions = {
+        ...options,
+        intentClassification,
+        nlu: intentClassification.confidence >= options.nlu.confidence
+          ? { ...options.nlu, intent: intentClassification.intent, confidence: intentClassification.confidence }
+          : options.nlu,
+      };
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'nlu.intent_enrichment_failed');
+    }
+  }
+
   // Try Gemini first (only AI provider).
   if (config.aiEnabled) {
     if (!config.geminiApiKey) {
@@ -1169,18 +1463,19 @@ async function handleFreeform(to, text, options = {}) {
     if (mongo.isEnabled()) {
       try {
         // Phase 3 narrow delegation hook: proposal-only orchestrator, falls back on null/error.
-        reply = await require('./ai-orchestrator.service').respond(to, text, options);
+        reply = await require('./ai-orchestrator.service').respond(to, text, replyOptions);
       } catch (err) {
         logger.warn({ err: err.name }, 'ai_orchestrator.delegation_failed');
       }
     }
-    if (!reply) reply = await generateReplyLimited(text, to, options);
+    if (!reply) reply = await generateReplyLimited(text, to, replyOptions);
     if (reply) {
       const metadata = ai.getLastReplyMetadata(to);
       if (metadata?.suggestHumanHandoff) {
         return handleUrgentHandoff(to, text);
       }
       if (metadata?.needsClarification) {
+        metrics.inc('nluClarifications');
         await knowledge.recordUnanswered({
           phone: to,
           text,
@@ -1201,7 +1496,10 @@ async function handleFreeform(to, text, options = {}) {
   }
 
   // Keep the fallback useful without claiming an answer when Gemini is unavailable.
-  const fallback = "I’m not able to answer that confidently right now. I can still share information about the owner's work, projects, and contact details, or pass a message to them. What would you prefer?";
+  const repeated = fallbackPromptCount(to, text) > 1;
+  const fallback = repeated
+    ? 'I’m still not understanding this question, and I don’t want to repeat the same reply. Could you rephrase it in one sentence, or type “message” and I’ll ask the owner to follow up?'
+    : 'Sorry—I couldn’t find a verified answer just now. Ask about the owner’s listed location, work, projects, or contact details, or type “message” and I’ll pass a message to the owner.';
   const fallbackReason = !config.aiEnabled
     ? 'AI replies are disabled'
     : config.geminiApiKey
@@ -1222,7 +1520,13 @@ async function handleFreeform(to, text, options = {}) {
     suggestedReply: '',
   });
   const result = await safeSend(to, fallback);
-  if (result?.ok) rememberFallbackPrompt(to);
+  if (result?.ok) {
+    const count = rememberFallbackPrompt(to, text);
+    if (count > 1) {
+      metrics.inc('nluRepeatedMisunderstandings');
+      logEvent('nlu_repeated_fallback', { from: maskPhone(to), count });
+    }
+  }
   return 'human_fallback';
 }
 
@@ -1247,6 +1551,10 @@ async function handleOwnerCommand(to, text) {
       `Flow completed: ${m.messageFlowCompleted}\nFlow abandoned: ${m.messageFlowAbandoned}\n` +
       `Rate limited: ${m.rateLimited}\nAPI failures: ${m.apiFailures}\nDelivery issues: ${m.deliveryFailures}\n` +
       `AI replies: ${m.aiReplies || 0}\nAI failures: ${m.aiFailures || 0}\nHandoffs: ${m.handoffs || 0}\nFollow-ups sent: ${m.followupsSent || 0}\n` +
+      `NLU analyzed: ${m.nluClassifications}\nLow-confidence NLU: ${m.nluLowConfidence}\nUnclassified NLU: ${m.nluFallbacks}\n` +
+      `NLU version: ${nlu.NLU_VERSION}\nRepeated misunderstandings / multi-intent / risk abstentions / clarifications: ${m.nluRepeatedMisunderstandings} / ${m.nluMultiIntentMessages} / ${m.nluRiskAbstentions} / ${m.nluClarifications}\n` +
+      `NLU shadow comparisons / disagreements: ${m.nluShadowComparisons} / ${m.nluShadowDisagreements}\nNLU review cases queued: ${m.nluReviewQueued}\n` +
+      `Telugu script / transliteration: ${m.nluTeluguScript} / ${m.nluTeluguTransliteration}\n` +
       `Uptime: ${Math.round(process.uptime())}s`);
   }
   if (cmd === '/inbox' || cmd === '/last') {
@@ -1275,6 +1583,39 @@ async function handleOwnerCommand(to, text) {
     if (!rows.length) return reliableText(to, 'There are no unanswered questions waiting for review.');
     const body = rows.map((row) => `ID: ${row._id}\nFrom: ${row.masked_phone}\nQuestion: ${String(row.message_text || '').slice(0, 300)}\nReason: ${row.reason}`).join('\n\n');
     return reliableText(to, `📥 *Questions awaiting approval*\n${body}\n\nApprove with: /approve <ID> | <answer in the desired customer language>`);
+  }
+  if (cmd === '/nlu-review') {
+    const rows = await knowledge.listNluReviews(10);
+    if (!rows.length) return reliableText(to, 'There are no unexpired NLU review cases waiting for a label.');
+    const body = rows.map((row) => (
+      `ID: ${row._id}\nFrom: ${row.masked_phone}\nMessage: ${row.redacted_text}\n` +
+      `Baseline: ${row.baseline_intent} (${row.baseline_confidence})\n` +
+      `Candidate: ${row.candidate_intent} (${row.candidate_confidence})`
+    )).join('\n\n');
+    return reliableText(to, `🧪 *NLU shadow review (redacted; expires after 30 days)*\n${body}\n\nLabel a reviewed case: /nlu-label <ID> <intent>`);
+  }
+  if (cmd === '/nlu-label') {
+    const match = arg.match(/^(\S+)\s+([a-z_]+)$/i);
+    if (!match) return reliableText(to, 'Usage: /nlu-label <ID> <intent> (for example: /nlu-label abc123 pricing)');
+    try {
+      await knowledge.labelNluReview(match[1], match[2], to);
+      return reliableText(to, 'Labeled and marked reviewed. Only reviewed, anonymized examples should be added to the offline NLU evaluation fixture.');
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'nlu.review_label_failed');
+      return reliableText(to, 'I could not label that case. Check the ID and supported intent, then try again.');
+    }
+  }
+  if (cmd === '/nlu-reviewed') {
+    const offset = /^\d+$/.test(arg) ? Number(arg) : 0;
+    const rows = await knowledge.listReviewedNluCases(5, offset);
+    if (!rows.length) return reliableText(to, 'There are no reviewed NLU examples available to export.');
+    const examples = rows.map((row) => ({
+      text: row.redacted_text,
+      intent: row.reviewed_intent,
+      reviewed: true,
+      split: row.review_split === 'holdout' ? 'holdout' : 'train',
+    }));
+    return reliableText(to, `Reviewed, redacted evaluation examples (offset ${offset}):\n${JSON.stringify(examples)}\n\nNext page: /nlu-reviewed ${offset + rows.length}`);
   }
   if (cmd === '/pending' || cmd === '/summary') return sendOwnerPendingSummary(to);
   if (cmd === '/expenses') return sendOwnerExpenseSummary(to);
@@ -1336,7 +1677,7 @@ async function handleOwnerCommand(to, text) {
     }
   }
   if (cmd === '/help' || cmd === '/commands') {
-    return reliableText(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/pending - summarize tasks, reminders, unanswered chats, and new messages\n/expense <amount> on <description> - log an expense\n/expenses - list recent expenses\n/remind <task> <date and time> - set a reminder\n/reminders - list reminders\n/reminder <ID> cancel - cancel a reminder (confirmation required)\n/notes and /tasks - list saved notes or open tasks\n/unanswered - review unclear questions\n/approve <ID> | <answer> - approve a saved answer\n/booking <ID> confirm|cancel - update a booking (cancel requires confirmation)\n/handled <id> - mark a message handled\n/delete <id> - request deletion (confirmation required)\n/resume <phone> - resume automated replies after handoff\n/help - this message');
+    return reliableText(to, 'Owner commands:\n/stats - bot metrics\n/inbox - last 5 saved messages\n/pending - summarize tasks, reminders, unanswered chats, and new messages\n/expense <amount> on <description> - log an expense\n/expenses - list recent expenses\n/remind <task> <date and time> - set a reminder\n/reminders - list reminders\n/reminder <ID> cancel - cancel a reminder (confirmation required)\n/notes and /tasks - list saved notes or open tasks\n/unanswered - review unclear questions\n/approve <ID> | <answer> - approve a saved answer\n/nlu-review - inspect redacted shadow-classifier cases\n/nlu-label <ID> <intent> - label a reviewed case\n    /nlu-reviewed [offset] - export reviewed examples in pages for the offline fixture\n/booking <ID> confirm|cancel - update a booking (cancel requires confirmation)\n/handled <id> - mark a message handled\n/delete <id> - request deletion (confirmation required)\n/resume <phone> - resume automated replies after handoff\n/help - this message');
   }
   if (cmd === '/resume') {
     const phone = normalizePhone(arg);
@@ -1408,17 +1749,22 @@ async function handleMessageInner(msg) {
       return;
     }
 
+    if (input.type === 'text' && /^[\s.!?,…]+$/u.test(input.text)) {
+      metrics.inc('messagesHandled');
+      logEvent('empty_text_ignored', { from: maskPhone(to), messageId: msg.id || '-' });
+      return;
+    }
+
     if (ignored) {
       await handleIgnoredMessage(to, msg, input, ignored, owner);
       return;
     }
 
-    const recentMessages = mongo.isEnabled() ? await records.recentConversation(to, 8) : [];
-    const conversationContext = recentMessages.slice().reverse()
-      .map((row) => `${row.role === 'user' ? 'User' : 'Assistant'}: ${row.text}`)
-      .join('\n')
-      .slice(0, 2500);
-    if (input.type !== 'audio') await setCurrentUserText(to, input.text);
+    let conversationContext = '';
+    if (input.type !== 'audio') {
+      await setCurrentUserText(to, input.text);
+      conversationContext = localConversationContext(to, input.text);
+    }
     await followup.cancel(to);
 
     if (!owner && isOptOutCommand(input.rawText || input.text)) {
@@ -1428,7 +1774,11 @@ async function handleMessageInner(msg) {
       return;
     }
 
-    const fallbackPrompt = fallbackPrompts.get(String(to));
+    let fallbackPrompt = fallbackPrompts.get(String(to));
+    if (fallbackPrompt && Date.now() - fallbackPrompt.ts > FALLBACK_PROMPT_TTL_MS) {
+      fallbackPrompts.delete(String(to));
+      fallbackPrompt = null;
+    }
     if (fallbackPrompt && Date.now() - fallbackPrompt.ts <= FALLBACK_PROMPT_TTL_MS && isFallbackDecline(input.text)) {
       fallbackPrompts.delete(String(to));
       await safeSend(to, 'Understood. I’ll leave it there. Message me anytime if you need help.', { localize: false });
@@ -1436,8 +1786,13 @@ async function handleMessageInner(msg) {
       logEvent('fallback_declined', { from: maskPhone(to) });
       return;
     }
-    fallbackPrompts.delete(String(to));
-
+    if (fallbackPrompt && Date.now() - fallbackPrompt.ts <= FALLBACK_PROMPT_TTL_MS && isFallbackExplanationRequest(input.text)) {
+      fallbackPrompts.delete(String(to));
+      await safeSend(to, 'Sorry—I couldn’t verify an answer just then, so I didn’t want to guess. Ask me a specific question and I’ll try again, or type “message” to pass it to the owner.', { localize: false });
+      metrics.inc('messagesHandled');
+      logEvent('fallback_explained', { from: maskPhone(to) });
+      return;
+    }
     const limited = await rateLimit(to);
     if (limited !== 'ok') {
       metrics.inc('rateLimited');
@@ -1494,6 +1849,7 @@ ${translation.slice(0, 500)}`);
         metrics.inc('messagesHandled');
         return;
       }
+      await logConversationSafely(to, 'user', input.text || 'Sent an image');
       if (owner) {
         const receipt = await ai.extractReceiptFacts(media.buffer, media.mimeType || input.mimeType);
         if (receipt?.isReceipt) {
@@ -1527,8 +1883,36 @@ ${translation.slice(0, 500)}`);
       metrics.inc('messagesHandled');
       return;
     }
-    if (input.type === 'audio') await setCurrentUserText(to, input.text);
+    if (input.type === 'audio') {
+      await setCurrentUserText(to, input.text);
+      conversationContext = localConversationContext(to, input.text);
+    }
+    if (mongo.isEnabled()) {
+      try {
+        const recentMessages = await records.recentConversation(to, 9);
+        const priorMessages = recentMessages.slice().reverse();
+        const latestMessage = priorMessages[priorMessages.length - 1];
+        if (latestMessage?.role === 'user' && latestMessage.text === input.text) priorMessages.pop();
+        const compactMessages = [];
+        for (const row of priorMessages) {
+          const previous = compactMessages[compactMessages.length - 1];
+          if (previous?.role === row.role && previous.text === row.text) continue;
+          compactMessages.push(row);
+        }
+        conversationContext = compactMessages
+          .map((row) => `${row.role === 'user' ? 'User' : 'Assistant'}: ${row.text}`)
+          .join('\n')
+          .slice(-2500);
+      } catch (err) {
+        logger.warn({ err: err.name, code: err.code }, 'conversation.context_load_failed');
+      }
+    }
     const understanding = nlu.analyze(input.text);
+    metrics.inc('nluClassifications');
+    if (understanding.confidence < 0.6) metrics.inc('nluLowConfidence');
+    if (understanding.intent === 'other') metrics.inc('nluFallbacks');
+    if (understanding.language === 'telugu') metrics.inc('nluTeluguScript');
+    if (understanding.language === 'telugu_transliteration') metrics.inc('nluTeluguTransliteration');
 
     // Privacy: allow users to delete their stored data.
     if (/^(delete my data|delete my info|privacy)$/i.test(input.text.trim())) {
@@ -1591,9 +1975,37 @@ ${translation.slice(0, 500)}`);
 
     let intent = MENU_IDS.has(input.id) ? input.id : null;
     const session = await sessions.get(to);
+    const shadowUnderstanding = await compareNluShadow(to, input.text, understanding, Boolean(session));
+    if (shadowUnderstanding.multiIntent) metrics.inc('nluMultiIntentMessages');
+
+    const cancellationAction = nlu.classifyCancellationAction(input.text);
+    if (cancellationAction?.act === 'negated') {
+      fallbackPrompts.delete(String(to));
+      metrics.inc('nluRiskAbstentions');
+      if (session && ['booking_cancel_reference', 'booking_cancel_confirm'].includes(session.step)) await sessions.clear(to);
+      await safeSend(to, 'Understood—I will not cancel your booking. The cancellation request is stopped; nothing has been changed.');
+      metrics.inc('messagesHandled');
+      return;
+    }
+    if (cancellationAction?.act === 'conditional') {
+      fallbackPrompts.delete(String(to));
+      metrics.inc('nluRiskAbstentions');
+      await safeSend(to, 'It sounds like you may be considering a cancellation, but I have not changed anything. Do you want to cancel a specific booking?');
+      metrics.inc('messagesHandled');
+      return;
+    }
+    if (cancellationAction?.act === 'completed') {
+      fallbackPrompts.delete(String(to));
+      await safeSend(to, 'Thanks for letting me know. I won’t start another cancellation. If you need help checking the request status, send its booking reference.');
+      metrics.inc('messagesHandled');
+      return;
+    }
 
     // Inside a flow, free text answers the current question; only "menu"/a menu tap breaks out.
-    if (!intent && (!session || t === 'menu')) intent = keywordIntent(t, understanding);
+    const pricingAndBooking = !session && shadowUnderstanding.intents.some((item) => item.intent === 'pricing')
+      && shadowUnderstanding.intents.some((item) => item.intent === 'appointment_request');
+    if (!intent && pricingAndBooking) intent = 'multi_request_pricing_appointment';
+    if (!intent && !isGreetingEcho(input.text) && (!session || t === 'menu')) intent = keywordIntent(t, understanding);
 
     if (intent && session) {
       await sessions.clear(to);
@@ -1602,6 +2014,7 @@ ${translation.slice(0, 500)}`);
     }
 
     if (!intent && session) {
+      fallbackPrompts.delete(String(to));
       await continueMessageFlow(to, session, input);
       metrics.inc('messagesHandled');
       const followupText = await ai.localizeText('Just checking in. Let me know if you would like to continue.', getCurrentUserText(to));
@@ -1618,6 +2031,11 @@ ${translation.slice(0, 500)}`);
       case 'appointment':
         await startAppointmentFlow(to, input.text);
         outcome = 'appointment_request_start';
+        await followup.cancel(to);
+        break;
+      case 'multi_request_pricing_appointment':
+        await startAppointmentFlow(to, input.text, pricingAnswer());
+        outcome = 'multi_request_pricing_appointment';
         await followup.cancel(to);
         break;
       case 'message':
@@ -1643,7 +2061,9 @@ ${translation.slice(0, 500)}`);
           sentiment: understanding.sentiment,
           nlu: understanding,
           conversationContext,
+          fallbackContext: fallbackPrompt ? { count: fallbackPrompt.count } : null,
           adminMode: owner,
+          correlationId: msg.correlation_id || msg.correlationId || null,
         };
         outcome = await handleFreeform(to, input.text, options);
         if (outcome !== 'human_fallback' && outcome !== 'urgent_handoff') {
@@ -1653,12 +2073,17 @@ ${translation.slice(0, 500)}`);
       }
     }
 
+    if (outcome !== 'human_fallback') fallbackPrompts.delete(String(to));
     metrics.inc('messagesHandled');
     logEvent('handled', {
       from: maskPhone(to),
       intent: outcome,
       nluIntent: understanding.intent,
       nluConfidence: understanding.confidence,
+      nluSource: understanding.source,
+      nluLanguage: understanding.language,
+      nluVersion: understanding.classifierVersion,
+      shadowVersion: shadowUnderstanding.classifierVersion,
     });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'bot.handle_message_failed');
@@ -1688,37 +2113,40 @@ async function startMessageFlow(to) {
   await safeSend(to, "Certainly. I can pass your message along. May I have your name, please?\n_(Type cancel at any time to stop.)_");
 }
 
-async function startAppointmentFlow(to, initialRequest) {
+async function startAppointmentFlow(to, initialRequest, lead = '') {
   const initial = String(initialRequest || '').trim();
-  const hasTime = /\b(?:at\s*)?(?:[01]?\d|2[0-3])(?::[0-5]\d)?\s*(?:am|pm)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/i.test(initial);
-  const dueAt = hasTime ? parseReminderDueAt(initial) : null;
+  const parsed = appointmentDateTimeInput(initial);
+  const dueAt = parsed.temporal.hasTime && !parsed.temporal.timeAmbiguous && !parsed.temporal.dateAmbiguous
+    ? parseReminderDueAt(parsed.dateTimeText)
+    : null;
   const data = {
     requestType: 'Appointment request',
     initialRequest: initial,
     service: serviceFromRequest(initial),
-    preferredDateTime: dueAt ? extractAppointmentDateTime(initial) : '',
+    preferredDateTime: dueAt ? extractAppointmentDateTime(parsed.dateTimeText) : '',
+    preferredDateTimeAt: dueAt ? dueAt.toISOString() : '',
+    timeZone: config.businessTz,
+    dateHint: parsed.date,
+    dateAmbiguous: parsed.temporal.dateAmbiguous,
   };
+  updateAppointmentSlotStates(data, parsed, dueAt);
   const session = { data, ts: Date.now() };
+  const send = (body) => safeSend(to, [lead, body].filter(Boolean).join('\n\n'));
 
   if (!data.preferredDateTime) {
     session.step = 'appointment_details';
     await sessions.set(to, session);
-    if (hasTime && !dueAt) {
-      return safeSend(to, data.service
-        ? 'That time appears to have passed or is unclear. What future date and time would you prefer? The owner will confirm availability.'
-        : 'That time appears to have passed or is unclear. What service is this for, and what future date and time would you prefer?');
-    }
-    return safeSend(to, data.service
-      ? 'What future date and time would you prefer? The owner will confirm availability.'
-      : 'What service or meeting is this for, and what future date and time would you prefer?');
+    metrics.inc('nluClarifications');
+    return send(appointmentDetailsPrompt(data, parsed.temporal));
   }
 
   if (!data.service) {
     session.step = 'appointment_service';
     await sessions.set(to, session);
-    return safeSend(to, `I can submit a request for ${data.preferredDateTime}; the owner must confirm availability. What service or meeting is this for?`);
+    metrics.inc('nluClarifications');
+    return send(`I can submit a request for ${data.preferredDateTime}; the owner must confirm availability. What service or meeting is this for?`);
   }
-  return beginAppointmentIdentity(to, session);
+  return beginAppointmentIdentity(to, session, lead);
 }
 
 function appointmentFlowGuidance(text) {
@@ -1742,14 +2170,14 @@ function isFlexibleAppointmentRequest(text) {
   return /^(?:when are you free|when are you available|when you are free|when you’re free|when you're free|whenever you are free|whenever you're free|any\s*time(?:\s+(?:is fine|works))?|anytime(?:\s+(?:is fine|works))?|i am flexible|i'm flexible|whatever works|you choose|first available|next available|any day works|no preference|okay book|ok book|please book|book it|go ahead|yes|sure|okay|ok)$/i.test(t);
 }
 
-async function beginAppointmentIdentity(to, session) {
+async function beginAppointmentIdentity(to, session, lead = '') {
   session.step = 'name';
   await sessions.set(to, session);
   const { service, preferredDateTime } = session.data;
   const flexible = preferredDateTime === FLEXIBLE_APPOINTMENT_TIME;
   const timing = flexible ? 'at a time that works for you' : `on ${preferredDateTime}`;
   const confirmation = flexible ? 'The owner will suggest and confirm a time.' : 'The owner must confirm availability.';
-  return safeSend(to, `I can submit your request for ${service} ${timing}. ${confirmation} May I have your name?`);
+  return safeSend(to, [lead, `I can submit your request for ${service} ${timing}. ${confirmation} May I have your name?`].filter(Boolean).join('\n\n'));
 }
 
 async function confirmAppointmentRequest(to, session) {
@@ -1763,10 +2191,96 @@ async function confirmAppointmentRequest(to, session) {
   return followUpButtonsOrConfirm(to, `${summary(session.data)}\n\n${note} Send this request?`);
 }
 
+async function resumeAppointmentFlow(to, session) {
+  const d = session.data;
+  const resumeStep = d.resumeStep;
+  delete d.resumeStep;
+  if (resumeStep === 'confirm') return confirmAppointmentRequest(to, session);
+  if (resumeStep === 'contact') {
+    session.step = 'contact';
+    await sessions.set(to, session);
+    return safeSend(to, `Updated preference: ${d.preferredDateTime}. What is the best way to reach you (email or phone number)? Type skip if you prefer not to share contact details.`);
+  }
+  if (resumeStep === 'name') {
+    session.step = 'name';
+    await sessions.set(to, session);
+    return safeSend(to, `Updated preference: ${d.preferredDateTime}. May I have your name?`);
+  }
+  if (resumeStep === 'appointment_service') {
+    session.step = 'appointment_service';
+    await sessions.set(to, session);
+    return safeSend(to, `Updated preference: ${d.preferredDateTime}. What service or meeting is this for?`);
+  }
+  return beginAppointmentIdentity(to, session);
+}
+
+async function reviseAppointmentPreference(to, session, text) {
+  const d = session.data;
+  const current = nlu.extractTemporalSlots(d.preferredDateTime || d.dateHint || '');
+  const fallbackDate = businessLocalDate(d.preferredDateTimeAt) || current.datePhrase || d.dateHint || '';
+  const parsed = appointmentDateTimeInput(text, fallbackDate);
+  const existingTime = current.timePhrase
+    || (d.slotStates?.time?.certainty === 'confirmed' ? d.slotStates.time.value : '');
+  if (!parsed.temporal.hasTime && existingTime && !parsed.temporal.timeRange?.length && !parsed.temporal.timeWindow) {
+    parsed.temporal.timePhrase = existingTime;
+    parsed.temporal.hasTime = true;
+    parsed.temporal.timeOnly = false;
+    parsed.dateTimeText = [parsed.date, existingTime].filter(Boolean).join(' at ');
+  }
+  updateAppointmentSlotStates(d, parsed);
+  d.resumeStep = session.step;
+  d.dateHint = parsed.date;
+  d.dateAmbiguous = parsed.temporal.dateAmbiguous;
+  d.preferredDateTime = '';
+  d.preferredDateTimeAt = '';
+  session.step = 'appointment_details';
+  if (d.dateAmbiguous || parsed.temporal.timeAmbiguous || !containsDateTime(parsed.dateTimeText)) {
+    await sessions.set(to, session);
+    return askAppointmentClarification(to, appointmentDetailsPrompt(d, parsed.temporal));
+  }
+  const dueAt = parseReminderDueAt(parsed.dateTimeText);
+  if (!dueAt) {
+    await sessions.set(to, session);
+    return askAppointmentClarification(to, 'I could not confirm that revised future date and time. Please send the date and exact time with AM or PM.');
+  }
+  const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'long', timeZone: config.businessTz }).format(dueAt).toLowerCase();
+  if (!dateWithinWeekdayRange(dueAt, d.constraints?.dateRange)) {
+    await sessions.set(to, session);
+    return askAppointmentClarification(to, `Please choose a date between ${d.constraints.dateRange[0]} and ${d.constraints.dateRange[1]}.`);
+  }
+  if (!timeRangeContains(dueAt, d.constraints?.timeRange, parsed.temporal.timePhrase || d.slotStates?.time?.value)) {
+    await sessions.set(to, session);
+    return askAppointmentClarification(to, `Please choose an exact time within ${d.constraints.timeRange[0]}–${d.constraints.timeRange[1]}.`);
+  }
+  if (d.constraints?.excludedWeekdays?.includes(weekday)) {
+    await sessions.set(to, session);
+    return askAppointmentClarification(to, `You asked to exclude ${weekday}. Please choose a different day and time.`);
+  }
+  const busy = await availability.checkBusyTime(dueAt);
+  if (busy) {
+    await sessions.set(to, session);
+    const until = busy.end ? ` until ${availability.formatLocalTime(busy.end)}` : '';
+    return askAppointmentClarification(to, `The owner is in ${busy.label}${until} then. Please choose another time.`);
+  }
+  const displayDate = parsed.temporal.hasDate ? parsed.date : current.datePhrase || fallbackDate;
+  d.preferredDateTime = `${displayDate} at ${parsed.temporal.timePhrase}`.trim();
+  d.preferredDateTimeAt = dueAt.toISOString();
+  d.timeZone = config.businessTz;
+  delete d.dateHint;
+  delete d.dateAmbiguous;
+  updateAppointmentSlotStates(d, parsed, dueAt);
+  return resumeAppointmentFlow(to, session);
+}
+
 async function continueMessageFlow(to, s, input) {
   const text = input.text;
   const t = text.toLowerCase();
   const d = s.data;
+  if (d.requestType === 'Appointment request' && s.step !== 'appointment_details'
+    && s.step !== 'booking_cancel_reference' && s.step !== 'booking_cancel_confirm'
+    && nlu.extractTemporalSlots(text).correction) {
+    return reviseAppointmentPreference(to, s, text);
+  }
 
   switch (s.step) {
     case 'admin_expense_amount': {
@@ -1890,58 +2404,114 @@ async function continueMessageFlow(to, s, input) {
       if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service and preferred date/time under ${MAX_MESSAGE_LEN} characters.`);
       if (isFlexibleAppointmentRequest(text)) {
         d.preferredDateTime = FLEXIBLE_APPOINTMENT_TIME;
+        d.slotStates ||= {
+          service: { value: '', certainty: 'missing', source: 'customer' },
+          date: { value: '', certainty: 'missing', source: 'customer' },
+          time: { value: '', certainty: 'missing', source: 'customer' },
+        };
+        d.slotStates.date = { value: 'flexible', certainty: 'confirmed', source: 'customer' };
+        d.slotStates.time = { value: 'flexible', certainty: 'confirmed', source: 'customer' };
         delete d.dateHint;
         if (!d.service) {
           s.step = 'appointment_service';
           await sessions.set(to, s);
-          return safeSend(to, 'Sure—I’ll ask the owner to suggest a time and confirm it. What service or meeting is this for?');
+          return askAppointmentClarification(to, 'Sure—I’ll ask the owner to suggest a time and confirm it. What service or meeting is this for?');
         }
         return beginAppointmentIdentity(to, s);
       }
       const guidance = appointmentFlowGuidance(text);
       if (guidance) return safeSend(to, guidance);
-      d.service = d.service || serviceFromRequest(text);
-      const dateHint = reminderDateHint(text);
-      const dateTimeText = `${d.dateHint || ''} ${text}`.trim();
+      const parsed = appointmentDateTimeInput(text, d.dateHint || '');
+      if (!parsed.temporal.hasTime && parsed.temporal.hasDate && d.slotStates?.time?.certainty === 'confirmed'
+        && !parsed.temporal.timeRange?.length && !parsed.temporal.timeWindow) {
+        parsed.temporal.timePhrase = d.slotStates.time.value;
+        parsed.temporal.hasTime = true;
+        parsed.dateTimeText = [parsed.date, d.slotStates.time.value].filter(Boolean).join(' at ');
+      }
+      if (!d.service && !parsed.temporal.correction) d.service = serviceFromRequest(text);
+      updateAppointmentSlotStates(d, parsed);
+      if (parsed.temporal.hasDate) {
+        d.dateHint = parsed.date;
+        d.dateAmbiguous = parsed.temporal.dateAmbiguous;
+      }
+      if (d.dateAmbiguous) {
+        await sessions.set(to, s);
+        return askAppointmentClarification(to, appointmentDetailsPrompt(d, parsed.temporal));
+      }
+      if (parsed.temporal.timeAmbiguous) {
+        await sessions.set(to, s);
+        return askAppointmentClarification(to, appointmentDetailsPrompt(d, parsed.temporal));
+      }
+      const dateTimeText = parsed.dateTimeText;
       if (!containsDateTime(dateTimeText)) {
-        if (dateHint) {
-          d.dateHint = dateHint;
+        if (parsed.date) {
+          d.dateHint = parsed.date;
           await sessions.set(to, s);
-          return safeSend(to, `What time would work for ${dateHint.replace(/^on\s+/i, '')}? For example, 5pm. The owner will confirm availability.`);
+          return askAppointmentClarification(to, appointmentDetailsPrompt(d, parsed.temporal));
         }
         await sessions.set(to, s);
-        return safeSend(to, d.service
-          ? 'I still need a future day and time, such as tomorrow at 5pm. I can’t see live slots; the owner confirms availability.'
-          : 'I still need the service or meeting topic and a future day and time, such as a website meeting tomorrow at 5pm.');
+        return askAppointmentClarification(to, appointmentDetailsPrompt(d, parsed.temporal));
       }
       const dueAt = parseReminderDueAt(dateTimeText);
-      if (!dueAt) return safeSend(to, 'I could not confirm that as a future date and time. Please send a future day and time, such as tomorrow at 5pm.');
+      if (!dueAt) {
+        d.dateHint = parsed.date || d.dateHint;
+        await sessions.set(to, s);
+        return askAppointmentClarification(to, 'I could not confirm that as a future date and time. Please choose a future date and specify AM or PM; the date is interpreted in ' + config.businessTz + '.');
+      }
+      if (!dateWithinWeekdayRange(dueAt, d.constraints?.dateRange)) {
+        await sessions.set(to, s);
+        return askAppointmentClarification(to, `Please choose a day between ${d.constraints.dateRange[0]} and ${d.constraints.dateRange[1]}.`);
+      }
+      if (!timeRangeContains(dueAt, d.constraints?.timeRange, parsed.temporal.timePhrase || d.slotStates?.time?.value)) {
+        await sessions.set(to, s);
+        return askAppointmentClarification(to, `Please choose an exact time within ${d.constraints.timeRange[0]}–${d.constraints.timeRange[1]}.`);
+      }
+      if (d.constraints?.excludedWeekdays?.length) {
+        const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'long', timeZone: config.businessTz }).format(dueAt).toLowerCase();
+        if (d.constraints.excludedWeekdays.includes(weekday)) {
+          await sessions.set(to, s);
+          return askAppointmentClarification(to, `You asked to exclude ${weekday}. Please choose a different day and time; I’ll interpret it in ${config.businessTz}.`);
+        }
+      }
       const busy = await availability.checkBusyTime(dueAt);
       if (busy) {
+        d.dateHint = parsed.date || d.dateHint;
+        await sessions.set(to, s);
         const until = busy.end ? ` until ${availability.formatLocalTime(busy.end)}` : '';
-        return safeSend(to, `The owner is in ${busy.label}${until} on that day. What time after that would work for you? The owner will confirm the appointment.`);
+        return askAppointmentClarification(to, `The owner is in ${busy.label}${until} on that day. What time after that would work for you? The owner will confirm the appointment.`);
       }
       d.preferredDateTime = extractAppointmentDateTime(dateTimeText);
+      d.preferredDateTimeAt = dueAt.toISOString();
+      d.timeZone = config.businessTz;
+      updateAppointmentSlotStates(d, parsed, dueAt);
       delete d.dateHint;
+      delete d.dateAmbiguous;
       d.service = d.service || serviceFromRequest(d.initialRequest);
       if (!d.service) {
         s.step = 'appointment_service';
         await sessions.set(to, s);
-        return safeSend(to, 'What service or meeting topic is this request for?');
+        return askAppointmentClarification(to, 'What service or meeting topic is this request for?');
       }
+      if (d.resumeStep) return resumeAppointmentFlow(to, s);
       return beginAppointmentIdentity(to, s);
     }
 
     case 'appointment_service': {
       const guidance = appointmentFlowGuidance(text);
       if (guidance) return safeSend(to, guidance);
-      if (text.length < 2) return safeSend(to, 'What service or meeting topic should I include?');
+      if (text.length < 2) return askAppointmentClarification(to, 'What service or meeting topic should I include?');
       if (text.length > MAX_MESSAGE_LEN) return safeSend(to, `Please keep the service or meeting topic under ${MAX_MESSAGE_LEN} characters.`);
       d.service = text;
+      d.slotStates ||= {
+        service: { value: '', certainty: 'missing', source: 'customer' },
+        date: { value: '', certainty: 'missing', source: 'customer' },
+        time: { value: '', certainty: 'missing', source: 'customer' },
+      };
+      d.slotStates.service = { value: d.service, certainty: 'confirmed', source: 'customer' };
       if (!d.preferredDateTime) {
         s.step = 'appointment_details';
         await sessions.set(to, s);
-        return safeSend(to, 'What future date and time would you prefer? The owner will confirm availability.');
+        return safeSend(to, appointmentDetailsPrompt(d));
       }
       return beginAppointmentIdentity(to, s);
     }
@@ -1959,6 +2529,7 @@ async function continueMessageFlow(to, s, input) {
         await sessions.clear(to);
         currentUserText.delete(String(to));
         localHandoffs.delete(String(to));
+        localConversationHistory.delete(String(to));
         await safeSend(to, 'Your saved chats, notes, tasks, and preferences have been deleted. Booking requests were not changed.', { logConversation: false });
         return;
       }
@@ -1982,6 +2553,27 @@ async function continueMessageFlow(to, s, input) {
       }
       if (/^(no|n|keep|cancel)$/i.test(text)) await sessions.clear(to);
       return safeSend(to, 'The task remains open.');
+
+    case 'booking_cancel_reference': {
+      const reference = text.match(/\bBKG-[A-Z0-9]{4,}\b/i)?.[0];
+      if (!reference) return safeSend(to, 'Please send the booking reference, for example BKG-AB12CD34. Nothing has been changed.');
+      try {
+        const booking = await records.findBooking(to, reference);
+        if (!booking) return safeSend(to, 'I couldn’t find a booking matching that reference for your number. Please check it and try again.');
+        if (booking.status === 'cancelled') {
+          await sessions.clear(to);
+          return safeSend(to, 'That booking is already marked cancelled.');
+        }
+        await sessions.set(to, { step: 'booking_cancel_confirm', data: { id: booking._id }, ts: Date.now() });
+        return safeButtons(to, `Cancel booking ${booking._id}? Please confirm; this will update its saved status.`, [
+          { id: 'confirm', title: 'Confirm cancel' },
+          { id: 'cancel', title: 'Keep booking' },
+        ]);
+      } catch (err) {
+        logger.warn({ err: err.name, code: err.code }, 'records.booking_cancel_prepare_failed');
+        return safeSend(to, 'I couldn’t check that booking right now. Please try again later.');
+      }
+    }
 
     case 'booking_cancel_confirm':
       if (input.id === 'confirm' || /^(yes|y|confirm)$/i.test(text)) {
@@ -2079,6 +2671,11 @@ async function finalise(to, s) {
       contact: d.contact || '',
       service: d.service,
       preferredDateTime: d.preferredDateTime,
+      preferredDateTimeAt: d.preferredDateTimeAt,
+      timeZone: d.timeZone || config.businessTz,
+      slotStates: d.slotStates,
+      slotHistory: d.slotHistory,
+      constraints: d.constraints,
     });
   }
 
@@ -2116,7 +2713,7 @@ module.exports = {
   handleMessage, parseInput, keywordIntent, notifyBookingStatus, resumeAutomatedReplies,
   _test: {
     rateLimit, summary, lastMessages, setRateLimitEnabled, clearRateLimits,
-    clearLocalState: () => { localHandoffs.clear(); currentUserText.clear(); fallbackPrompts.clear(); },
+    clearLocalState: () => { localHandoffs.clear(); currentUserText.clear(); fallbackPrompts.clear(); localConversationHistory.clear(); },
     clearReplyClaims: () => replyClaims.clear(),
     containsDateTime, serviceFromRequest, parseReminderDueAt, appointmentFlowGuidance,
     classifyIgnorableMessage,

@@ -42,6 +42,49 @@ test('lexical fallback avoids returning documents with no matching terms', () =>
   assert.equal(ranked.length, 0);
 });
 
+test('lexical retrieval tokenizes Telugu text', () => {
+  const ranked = rag._test.lexicalRank('అపాయింట్మెంట్', [
+    { source: 'faq', title: 'సమావేశం', text: 'అపాయింట్మెంట్ వివరాలు' },
+    { source: 'faq', title: 'ధర', text: 'ప్రాజెక్ట్ ధర' },
+  ]);
+  assert.equal(ranked.length, 1);
+  assert.match(ranked[0].text, /అపాయింట్మెంట్/);
+});
+
+test('semantic retrieval falls back to lexical matches when vector search finds none', async () => {
+  const originalFetch = global.fetch;
+  const originalDataDir = config.dataDir;
+  const originalApiKey = config.geminiApiKey;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rag-lexical-fallback-'));
+  global.fetch = async (_url, options) => {
+    const { requests } = JSON.parse(options.body);
+    return {
+      ok: true,
+      json: async () => ({
+        embeddings: requests.map((request) => {
+          const values = Array(rag._test.EMBEDDING_DIMENSIONS).fill(0);
+          values[request.taskType === 'QUESTION_ANSWERING' ? 1 : 0] = 1;
+          return { values };
+        }),
+      }),
+    };
+  };
+  config.dataDir = dataDir;
+  config.geminiApiKey = 'test-gemini-key';
+  rag._test.reset();
+  try {
+    const result = await rag.retrieve('pricing');
+    assert.equal(result.mode, 'lexical');
+    assert.ok(result.sources.some((source) => /pricing/i.test(source.title)));
+  } finally {
+    global.fetch = originalFetch;
+    config.dataDir = originalDataDir;
+    config.geminiApiKey = originalApiKey;
+    rag._test.reset();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('semantic retrieval embeds the question and persists a reusable document index', async () => {
   const originalFetch = global.fetch;
   const originalDataDir = config.dataDir;

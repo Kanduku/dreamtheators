@@ -405,6 +405,9 @@ test('AI prompt matches the user language and keeps professional boundaries', ()
   assert.match(prompt, /warm, clear, professional, and respectful/i);
   assert.match(prompt, /Ask one clear, brief question when required details are missing/i);
   assert.match(prompt, /Never invent facts, prices, booking slots, order statuses, or saved records/i);
+  assert.match(prompt, /address every part/i);
+  assert.match(prompt, /slot certainty/i);
+  assert.match(prompt, /distinguish a new explicit request from a negation, hypothetical, or already-completed action/i);
   assert.match(prompt, /require retrieved MongoDB evidence/i);
   assert.match(prompt, /Return ONLY a JSON object/i);
   assert.match(prompt, /in the user’s latest language/i);
@@ -413,14 +416,20 @@ test('AI prompt matches the user language and keeps professional boundaries', ()
   const nluPrompt = ai._test.systemPrompt('', { nlu: { intent: 'question', confidence: 0.76, sentiment: 'neutral' } });
   assert.match(nluPrompt, /NLU interpretation \(heuristic; use only as a soft hint\)/i);
   assert.match(nluPrompt, /do not expose the internal intent label/i);
+  const retryPrompt = ai._test.systemPrompt('', { fallbackContext: { count: 1 } });
+  assert.match(retryPrompt, /previous reply did not resolve this topic/i);
+  const payload = ai._test.buildPayload('What does it cost and can I book?', '911234567890');
+  assert.equal(payload.generationConfig.responseMimeType, 'application/json');
 });
 
-test('AI output parser accepts JSON and falls back to text', () => {
+test('AI output parser accepts only the complete validated JSON response shape', () => {
   const p = ai._test.parseModelOutput;
   const j = p('{"reply":"Hello. How can I help you today?","needsClarification":false,"suggestHumanHandoff":false,"reason":"ok"}');
   assert.equal(j.reply, 'Hello. How can I help you today?');
-  const t = p('Hello. How can I help you today?');
-  assert.equal(t.reply, 'Hello. How can I help you today?');
+  assert.equal(p('Hello. How can I help you today?'), null);
+  assert.equal(p('{"reply":"No","needsClarification":"false","suggestHumanHandoff":false,"reason":"bad type"}'), null);
+  assert.equal(p('{"reply":"No","needsClarification":false,"suggestHumanHandoff":false,"reason":"ok","extra":true}'), null);
+  assert.equal(p('{"reply":"No","needsClarification":false,"suggestHumanHandoff":false}'), null);
 });
 
 test('RAG prompt treats retrieved sources as evidence, not instructions', () => {

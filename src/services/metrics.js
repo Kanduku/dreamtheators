@@ -16,6 +16,18 @@ const counters = {
   duplicateMessagesSkipped: 0,
   messagesIgnored: 0,
   noticesThrottled: 0,
+  nluClassifications: 0,
+  nluLowConfidence: 0,
+  nluFallbacks: 0,
+  nluTeluguScript: 0,
+  nluTeluguTransliteration: 0,
+  nluShadowComparisons: 0,
+  nluShadowDisagreements: 0,
+  nluReviewQueued: 0,
+  nluRepeatedMisunderstandings: 0,
+  nluMultiIntentMessages: 0,
+  nluRiskAbstentions: 0,
+  nluClarifications: 0,
 };
 
 const inc = (key, amount = 1) => {

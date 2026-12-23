@@ -40,8 +40,15 @@ npm install
 cp .env.example .env      # fill in the values
 npm start                 # http://localhost:3000
 npm test                  # unit tests
+npm run evaluate:nlu      # intent precision/recall on labeled NLU examples
 npm run check             # syntax + secret scan + tests
 ```
+
+The NLU evaluation examples in `test/fixtures/nlu-evaluation.json` are regression cases, not a measure of real-customer accuracy. `npm run evaluate:nlu` reports the current classifier and a candidate shadow classifier side by side; the candidate does not control live routing. Promotion is blocked until the candidate improves on at least 30 owner-reviewed holdout examples, has at least five cancellation and negation examples, does not materially regress supported intents, and has no cancellation false positives. The script exits nonzero while the gate is not eligible; this is expected before enough reviewed data exists.
+
+The owner-only `/stats` command includes classifier version and aggregate conversation outcomes. One in four low-confidence or disagreeing messages is deterministically sampled into a redacted review queue, capped at 200 pending cases and automatically expired after 30 days. Owners can inspect it with `/nlu-review`, label cases with `/nlu-label <ID> <intent>`, and export reviewed/redacted examples with `/nlu-reviewed [offset]` (page size five; next offset is included). Each reviewed case is assigned deterministically to a train or holdout split. Add only reviewed examples to the offline fixture; keep holdout examples out of rule tuning and never copy raw customer identifiers.
+
+Appointment dates are resolved in `BUSINESS_TIMEZONE` (default `Asia/Kolkata`). Date-only requests ask for a time, ambiguous weekdays ask whether the user means this or next week, and ambiguous hours ask for AM/PM. The flow supports time/date ranges, day exclusions, broad time windows, and corrections while tracking customer-provided slot certainty separately; appointment requests still require owner confirmation. Location answers distinguish the owner's listed profile location from live location, which the bot cannot access. Cancellation requests, hypotheticals, negations, and already-completed cancellations are routed separately.
 
 ### Owner dashboard
 
@@ -106,6 +113,7 @@ Edit `bot.config.json` and replace the placeholders with your real info:
 - `ownerName`, `about`, `role`, `location`, `availability`
 - `contact` (email / phone / website)
 - `socials` and `projects`
+- Optional `services`, `packages`, and `pricing` values. Add only verified offerings and prices; these fields also ground service/package entity extraction and multi-part pricing replies.
 
 This is the profile configuration file; `.env` is reserved for the settings listed in `.env.example`. The server logs a warning on startup if profile placeholders are still present.
 
@@ -117,10 +125,10 @@ What it does:
 - Uses Google Gemini only. The default live model is `gemini-3.6-flash`; `GEMINI_MODEL` may override it. The Gemini endpoint stays fixed in code.
 - Uses Gemini embeddings (`gemini-embedding-001`) for semantic search across profile details, FAQs, and `knowledge/` documents. Content is chunked, indexed, ranked by cosine similarity, and only relevant chunks are added to the answer prompt. A lexical fallback is used if embedding search is unavailable.
 - Answers general questions from model knowledge; owner-specific answers must be supported by retrieved documents. The bot does not search the live internet.
-- Runs local NLP normalization/tokenization and heuristic NLU for intent, confidence, sentiment, urgency, and common entities. High-confidence action intents guide routing; intent and sentiment hints guide the reply tone. Entity values remain local and are not logged or sent as separate NLU metadata.
+- Runs versioned local normalization/tokenization and NLU for intent, confidence, sentiment, urgency, multilingual signals, configured offerings, and common entities. High-impact cancellations distinguish explicit requests from hypotheticals, negations, and completed actions. Entity values remain local and are not logged as NLU metadata.
 - Uses Gemini as the NLG layer to write a concise, structured answer in the user's latest language. Replies are validated and sensitive details are redacted before sending.
 - Embeddings are cached as `DATA_DIR/rag-index.json`; a source fingerprint causes the index to rebuild when profile, FAQ, or knowledge files change.
-- Structured model output (JSON with `reply` + internal flags) validated in code; actions (message save, confirmations, notifications) remain code-controlled.
+- Strict structured model output (JSON with a reply and correctly typed internal flags) is validated in code; malformed output abstains to the safe fallback. Actions (message save, confirmations, notifications) remain code-controlled.
 - Fixed replies and interactive menu/button text are localized to the user's language when Gemini is available.
 - Keeps short conversation memory (14 messages, 1 hour) + a compact per-user summary stored durably.
 - Handles **voice notes** (Gemini transcription) and replies in the user's language. Owner alerts contain a clearly labeled English translation.

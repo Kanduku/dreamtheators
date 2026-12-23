@@ -45,11 +45,13 @@ function buildPlanPrompt({ agent, intent, context, knowledge }) {
   ].join('\n') + `\n\nBusiness context:\n${context.text || '(none)'}\n\nApproved knowledge:\n${knowledge.context || '(none)'}`;
 }
 
-async function assess({ phone = '', message = '', audience = 'owner', correlationId = null } = {}) {
+async function assess({
+  phone = '', message = '', audience = 'owner', correlationId = null, intentClassification = null,
+} = {}) {
   requireMongo();
   const [context, intent] = await Promise.all([
     businessContext.buildContext({ phone, audience, purpose: 'ai_orchestration' }),
-    intentEngine.classify({ message, phone, audience }),
+    intentClassification || intentEngine.classify({ message, phone, audience }),
   ]);
   const agent = agentRegistry.getAgent(intent.agentId) || agentRegistry.getAgent('master');
   const knowledge = await ragRetrieval.retrieve({ query: message, audience, limit: 3 }).catch(() => ({ context: '', sources: [], mode: 'unavailable' }));
@@ -114,7 +116,11 @@ async function assess({ phone = '', message = '', audience = 'owner', correlatio
 async function respond(phone, message, options = {}) {
   if (!mongo.isEnabled()) return null;
   const result = await assess({
-    phone, message, audience: 'customer', correlationId: options.correlationId || null,
+    phone,
+    message,
+    audience: 'customer',
+    correlationId: options.correlationId || null,
+    intentClassification: options.intentClassification || null,
   });
   const { decision, intent } = result;
   const suggestHumanHandoff = Boolean(

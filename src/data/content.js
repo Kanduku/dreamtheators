@@ -21,6 +21,9 @@ function loadJsonConfig() {
 
 const CFG = loadJsonConfig();
 const pick = (cfgValue, fallback) => cfgValue ?? fallback;
+const vocabulary = (value) => Array.isArray(value)
+  ? value.map((item) => typeof item === 'string' ? item : item?.name).filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim())
+  : [];
 
 const ownerName = pick(CFG.ownerName, 'Nagendra Kumar');
 const cfgSocials = Array.isArray(CFG.socials) ? CFG.socials.filter((s) => s && s.label && s.value) : [];
@@ -39,6 +42,9 @@ const PROFILE = {
   role: pick(CFG.ownerRole, 'Developer / Creator'),
   location: pick(CFG.ownerCity, 'India'),
   availability: pick(CFG.availability, 'Usually replies within a few hours.'),
+  services: vocabulary(CFG.services),
+  packages: vocabulary(CFG.packages),
+  pricing: pick(CFG.pricing, ''),
   contact: {
     email: pick(CFG.contact?.email, 'nagendrakandukuru96@gmail.com'),
     phone: pick(CFG.contact?.phone, '+91 9391999571'),
