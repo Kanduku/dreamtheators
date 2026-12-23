@@ -6,6 +6,7 @@ const ai = require('./ai');
 const { randomUUID } = require('crypto');
 const { logger } = require('../utils/logger');
 const { whatsappLimiter } = require('../utils/limit');
+const observability = require('./observability.service');
 
 const MAX_ATTEMPTS = 3;
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);

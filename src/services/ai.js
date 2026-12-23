@@ -486,7 +486,38 @@ async function generateReply(userText, phone, options = {}) {
   } finally { if (timer) clearTimeout(timer); }
 }
 
+/**
+ * Structured Gemini JSON call for Phase 3 agents/decision engine.
+ * Gemini is the only permitted provider; output is Zod-validated and bounded.
+ */
+async function callGeminiStructured(systemInstruction, userText, schema, options = {}) {
+  if (!config.aiEnabled || !config.geminiApiKey) return null;
+  const model = config.geminiModel || DEFAULT_MODEL;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(config.aiTimeoutMs, options.timeoutMs || 10000));
+  try {
+    const data = await callGemini(model, {
+      system_instruction: { parts: [{ text: String(systemInstruction || '').slice(0, 6000) }] },
+      contents: [{ role: 'user', parts: [{ text: redactSensitiveText(String(userText || '')).slice(0, 3000) }] }],
+      generationConfig: { temperature: 0, maxOutputTokens: 450 },
+    }, controller.signal);
+    const raw = extractReply(data).trim();
+    const json = raw.match(/\{[\s\S]*\}/);
+    if (!json) return null;
+    const parsed = schema.safeParse(JSON.parse(json[0]));
+    return parsed.success ? parsed.data : null;
+  } catch (err) {
+    logger.warn({ err: err.name, status: err.status, code: err.code }, 'ai.structured_call_failed');
+    return null;
+  } finally { clearTimeout(timer); }
+}
+
+function setLastReplyMetadata(phone, metadata = {}) {
+  replyMetadata.set(phone, { ts: Date.now(), ...metadata });
+}
+
 module.exports = {
+  callGeminiStructured, setLastReplyMetadata,
   generateReply, generateImageReply, extractReceiptFacts, transcribeAudio, translateToEnglish, localizeText, localizeTexts, sanitizeReply, sanitizeOutgoingText,
   isEnglishReply, getLastReplyMetadata, clearHistory,
   _test: { clearHistory, getHistory, remember, systemPrompt, sanitizeReply, sanitizeOutgoingText, buildPayload, detectLanguageHint, parseModelOutput, isEnglishReply, looksLikeHinglish, containsDisallowedScript, localizeText, localizeTexts, generateImageReply, extractReceiptFacts, DEFAULT_MODEL, MAX_HISTORY, HISTORY_TTL_MS },

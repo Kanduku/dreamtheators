@@ -7,6 +7,8 @@ const admin = require('./routes/admin');
 const path = require('path');
 const fs = require('fs');
 const { logger } = require('./utils/logger');
+const { correlationMiddleware } = require('./middleware/correlation.middleware');
+const { observabilityMiddleware } = require('./middleware/observability.middleware');
 
 let helmet = null;
 try { helmet = require('helmet'); } catch { /* optional */ }
@@ -27,6 +29,8 @@ function createApp() {
       redact: ['req.headers.authorization', 'req.headers.cookie'],
     }));
   }
+  app.use(correlationMiddleware);
+  app.use(observabilityMiddleware);
   // keep the raw body: required to verify Meta's signature
   app.use(express.json({ limit: '256kb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 

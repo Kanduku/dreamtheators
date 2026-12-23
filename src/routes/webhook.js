@@ -153,7 +153,8 @@ router.post('/', async (req, res) => {
   const statusCount = changes.reduce((total, change) => (
     total + (Array.isArray(change?.value?.statuses) ? change.value.statuses.length : 0)
   ), 0);
-  logger.info({ entryCount: entries.length, messageCount, statusCount }, 'webhook.payload_received');
+  logger.info({ entryCount: entries.length, messageCount, statusCount, correlationId: req.correlationId }, 'webhook.payload_received');
+  observability.recordWebhook('received');
 
   try {
     // Persist/enqueue before ACK so accepted webhooks are not lost on restart.
@@ -196,14 +197,16 @@ router.post('/', async (req, res) => {
             logger.info({ id: msg.id }, 'webhook.duplicate_skipped');
             continue;
           }
-          const enqueued = await queue.enqueueWhatsAppMessage(msg);
+          const enqueued = await queue.enqueueWhatsAppMessage({ ...msg, correlation_id: req.correlationId });
           if (!enqueued) {
             // Allow Meta's retry to enqueue instead of burning the claim.
             await releaseMessage(msg.id, claim.token);
-            logger.error({ id: msg.id }, 'webhook.enqueue_failed');
+            observability.recordWebhook('enqueueFailures');
+            logger.error({ id: msg.id, correlationId: req.correlationId }, 'webhook.enqueue_failed');
             return res.status(503).json({ error: 'queue_unavailable' });
           }
           metrics.inc('messagesIn');
+          observability.recordWebhook('accepted');
         }
       }
     }

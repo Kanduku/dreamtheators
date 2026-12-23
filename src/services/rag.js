@@ -358,6 +358,7 @@ function resetForTests() {
 
 module.exports = {
   retrieve,
+  embedTexts: embedBatch,
   _test: {
     createDocuments, chunkText, fingerprint, validVector, lexicalRank,
     vectorRank, cosineSimilarity, formatResults, EMBEDDING_MODEL,

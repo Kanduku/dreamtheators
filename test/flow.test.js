@@ -708,6 +708,33 @@ test('AI failure falls back to a human reply', async () => {
   assert.match(reply.body, /not able to answer that confidently/i);
 });
 
+test('AI fallback does not schedule a nudge and a decline ends the fallback exchange', async () => {
+  const originalSchedule = followup.schedule;
+  let aiCalls = 0;
+  const scheduled = [];
+  ai.generateReply = async () => {
+    aiCalls += 1;
+    return null;
+  };
+  followup.schedule = async (...args) => { scheduled.push(args); };
+
+  try {
+    await bot.handleMessage(msg(USER, 'random question here', 'wamid.fallback1'));
+    assert.equal(scheduled.length, 0);
+
+    await bot.handleMessage(msg(USER, 'No', 'wamid.fallback2'));
+    const declineReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(declineReply.body, /Understood\. I’ll leave it there/i);
+    assert.equal(aiCalls, 1);
+    assert.equal(scheduled.length, 0);
+
+    await bot.handleMessage(msg(USER, 'another question', 'wamid.fallback3'));
+    assert.equal(aiCalls, 2, 'a new question should be handled normally after the decline');
+  } finally {
+    followup.schedule = originalSchedule;
+  }
+});
+
 test('AI-disabled fallbacks log a safe reason and never include the API key', async () => {
   const originalAiEnabled = config.aiEnabled;
   const originalWarn = logger.warn;

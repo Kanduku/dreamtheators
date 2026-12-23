@@ -20,7 +20,11 @@ function fallbackDelete(phone) {
   if (db.getMode() === 'sqlite') db.kvDelete('followups', phone);
 }
 
-async function deliver(phone, text) {
+async function publishEvent(name, payload, options = {}) {
+  await require('./event-emitter').emit(name, payload, options);
+}
+
+async function deliver(phone, text, followupId = null) {
   const result = await wa.sendFollowUp(phone, text || undefined);
   if (!result.ok) throw Object.assign(new Error('WhatsApp follow-up delivery failed'), { code: result.status || result.error || 'send_failed' });
   try {
@@ -30,6 +34,7 @@ async function deliver(phone, text) {
   }
   metrics.inc('followupsSent');
   logger.info({ to: 'redacted' }, 'followup.sent');
+  await publishEvent('followup.sent', { phone, followup_id: followupId ? String(followupId) : undefined }, { source: 'followup' });
 }
 
 async function schedule(phone, text) {
@@ -81,7 +86,7 @@ async function drainMongo() {
       );
       if (!claim.modifiedCount) continue;
       try {
-        await deliver(item.phone, item.text);
+        await deliver(item.phone, item.text, item._id);
         await collection.deleteOne({ _id: item._id, status: 'processing' });
       } catch (err) {
         const attempts = Number(item.attempts || 0) + 1;
@@ -101,6 +106,7 @@ async function drainMongo() {
         );
         metrics.inc('followupsFailed');
         logger.warn({ id: item._id, attempts, dead, err: err.name, code: err.code }, 'followup.failed');
+        if (dead) await publishEvent('followup.failed', { phone: item.phone, reason: `${err.name || 'Error'}${err.code ? ` (${err.code})` : ''}` }, { source: 'followup' });
       }
     }
     await collection.updateMany(

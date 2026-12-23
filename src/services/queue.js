@@ -7,6 +7,7 @@ const mongo = require('./mongo');
 const bot = require('./bot');
 const { logger } = require('../utils/logger');
 const { sanitizeIncomingMessage } = require('../utils/privacy');
+const observability = require('./observability.service');
 
 const MAX_ATTEMPTS = 8;
 const POLL_INTERVAL_MS = 500;

@@ -6,8 +6,10 @@ const records = require('../services/records');
 const availability = require('../services/availability');
 const bot = require('../services/bot');
 const whatsapp = require('../services/whatsapp');
+const customers = require('../services/customers');
 const { logger } = require('../utils/logger');
 const { redactSensitiveText } = require('../utils/privacy');
+const { createRateLimit } = require('../middleware/rate-limit.middleware');
 
 const router = express.Router();
 const MAX_CAMPAIGN_RECIPIENTS = 25;
@@ -37,11 +39,23 @@ function tokenMatches(candidate) {
   return actualBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
+// Keep the canonical customer projection aligned with legacy contact writes.
+async function syncCustomerProjection(contact) {
+  try {
+    await customers.syncFromContact(contact);
+  } catch (err) {
+    logger.warn({ err: err.name }, 'admin.customer_projection_sync_failed');
+  }
+}
+
+router.use(createRateLimit({ windowMs: 60_000, max: 120, name: 'admin' }));
 router.use((req, res, next) => {
   if (!config.adminDashboardToken) return res.status(503).json({ error: 'dashboard_not_configured' });
   const authorization = req.get('authorization') || '';
   const match = authorization.match(/^Bearer (.+)$/i);
-  if (!match || !tokenMatches(match[1])) return res.status(401).json({ error: 'unauthorized' });
+  const streamToken = req.path === '/stream' && typeof req.query?.token === 'string' ? req.query.token : '';
+  const candidate = match ? match[1] : streamToken;
+  if (!candidate || !tokenMatches(candidate)) return res.status(401).json({ error: 'unauthorized' });
   if (!mongo.isEnabled()) return res.status(503).json({ error: 'mongodb_required' });
   return next();
 });
@@ -115,6 +129,15 @@ router.post('/recipients', async (req, res) => {
       },
       { upsert: true },
     );
+    await syncCustomerProjection({
+      phone,
+      contact: localContact || existing?.contact || '',
+      name: name || existing?.name || '',
+      tags,
+      opted_in: true,
+      consent_source: 'owner_dashboard',
+      updated_at: now,
+    });
     await records.logAudit('contact_added', { phone, name, tags });
     return res.status(201).json({ _id: phone, phone, contact: localContact || existing?.contact || '', name: name || existing?.name || '', tags, opted_in: true, created_at: existing?.created_at || now });
   } catch (err) {
@@ -154,6 +177,14 @@ router.post('/recipients/import', async (req, res) => {
         },
         { upsert: true },
       );
+      await syncCustomerProjection({
+        phone,
+        name: (typeof row?.name === 'string' ? row.name.trim().slice(0, 80) : '') || existing?.name || '',
+        tags: records.normalizeTagList(row?.tags),
+        opted_in: true,
+        consent_source: 'csv_import',
+        updated_at: now,
+      });
       imported += 1;
     }
     await records.logAudit('contacts_imported', { imported, skipped });
@@ -188,6 +219,7 @@ router.delete('/recipients/:id', async (req, res) => {
       { $set: { opted_in: false, opted_out_at: new Date(), updated_at: new Date() } },
     );
     if (!result.matchedCount) return res.status(404).json({ error: 'recipient_not_found' });
+    await syncCustomerProjection({ phone, opted_in: false, consent_source: 'owner_dashboard', opted_out_at: new Date() });
     return res.json({ ok: true });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.recipient_remove_failed');
@@ -250,6 +282,11 @@ router.post('/send', async (req, res) => {
 
     const sent = results.filter((result) => result.status === 'sent').length;
     await records.logAudit('campaign_sent', { kind: safeKind, total: results.length, sent, failed: results.length - sent });
+    void require('../services/event-emitter').emit('campaign.sent', {
+      campaign_id: `CMP-${Date.now()}-${results.length}`,
+      sent,
+      failed: results.length - sent,
+    }, { correlationId: req.correlationId, actor: 'owner_dashboard', source: 'admin' });
     return res.json({ total: results.length, sent, failed: results.length - sent, results });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.campaign_send_failed');
@@ -595,5 +632,17 @@ router.post('/preview', async (req, res) => {
     return res.status(503).json({ error: 'preview_unavailable' });
   }
 });
+
+// Phase 1 — Data Foundation routes (inherit bearer auth + Mongo guard above)
+router.use(require('./admin/data.routes'));
+// Phase 2 — Event & Automation Foundation routes
+router.use(require('./admin/automation.routes'));
+// Phase 3 — AI Intelligence routes
+router.use(require('./admin/ai.routes'));
+// Phase 4 — Dashboard Upgrade routes
+router.get('/stream', (req, res) => require('../services/realtime.service').stream(req, res, { role: 'owner' }));
+router.use(require('./admin/dashboard.routes'));
+// Phase 5 — Advanced Intelligence routes
+router.use(require('./admin/analytics.routes'));
 
 module.exports = router;

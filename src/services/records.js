@@ -90,12 +90,24 @@ async function recordConversation(phone, role, text) {
   if (!mongo.isEnabled()) return false;
   const content = redactSensitiveText(text).trim().slice(0, 900);
   if (!content) return false;
+  const createdAt = new Date();
   await (await mongo.collection('conversation_messages')).insertOne({
     phone: String(phone),
     role: role === 'assistant' ? 'assistant' : 'user',
     text: content,
-    created_at: new Date(),
+    created_at: createdAt,
   });
+  const emitter = require('./event-emitter');
+  const safePhone = String(phone || '').replace(/\D/g, '');
+  if (/^\d{8,15}$/.test(safePhone)) {
+    void emitter.emit(
+      role === 'assistant' ? 'message.sent' : 'message.received',
+      role === 'assistant'
+        ? { phone: safePhone, kind: 'assistant' }
+        : { phone: safePhone, intent: 'freeform' },
+      { idempotencyKey: `conversation:${role}:${safePhone}:${createdAt.getTime()}`, source: 'records' },
+    );
+  }
   return true;
 }
 
@@ -137,10 +149,21 @@ async function getBookingById(id) {
 
 async function setBookingStatus(id, status, allowedFrom) {
   requireMongo();
+  const booking = await (await mongo.collection('bookings')).findOne({ _id: String(id) });
   const result = await (await mongo.collection('bookings')).updateOne(
     { _id: String(id), status: { $in: allowedFrom } },
     { $set: { status: String(status), updated_at: new Date() } },
   );
+  if (result.matchedCount && ['confirmed', 'cancelled'].includes(String(status))) {
+    const phone = String(booking?.phone || '').replace(/\D/g, '');
+    if (/^\d{8,15}$/.test(phone)) {
+      void require('./event-emitter').emit(
+        status === 'confirmed' ? 'booking.confirmed' : 'booking.cancelled',
+        { phone, booking_id: String(id) },
+        { idempotencyKey: `booking:${status}:${id}`, source: 'records' },
+      );
+    }
+  }
   return result.matchedCount > 0;
 }
 
@@ -163,6 +186,12 @@ async function createBookingRequest({ id, phone, name, contact, service, preferr
     { $setOnInsert: record },
     { upsert: true },
   );
+  void require('./event-emitter').emit('booking.requested', {
+    phone: record.phone,
+    booking_id: record._id,
+    service: record.service || undefined,
+    preferred_date_time: record.preferred_date_time || undefined,
+  }, { idempotencyKey: `booking:requested:${record._id}`, source: 'records' });
   return record;
 }
 
@@ -186,6 +215,13 @@ async function createExpense({ ownerPhone, amount, currency = null, description,
     updated_at: now,
   };
   await (await mongo.collection('admin_expenses')).insertOne(record);
+  const ownerDigits = String(record.owner_phone || '').replace(/\D/g, '');
+  void require('./event-emitter').emit('expense.recorded', {
+    expense_id: record._id,
+    amount: record.amount,
+    currency: record.currency,
+    owner_phone: /^\d{8,15}$/.test(ownerDigits) ? ownerDigits : undefined,
+  }, { idempotencyKey: `expense:${record._id}`, source: 'records' });
   return record;
 }
 
@@ -415,6 +451,9 @@ async function cancelBooking(phone, id) {
     { _id: String(id), phone: String(phone), status: { $in: ['pending_owner_confirmation', 'confirmed'] } },
     { $set: { status: 'cancelled', updated_at: new Date() } },
   );
+  if (result.matchedCount && /^\d{8,15}$/.test(String(phone))) {
+    void require('./event-emitter').emit('booking.cancelled', { phone: String(phone), booking_id: String(id) }, { idempotencyKey: `booking:cancelled:${id}`, source: 'records' });
+  }
   return result.matchedCount > 0;
 }
 
@@ -426,6 +465,12 @@ async function setHandoff(phone, reason) {
     { $set: { status: 'active', reason: String(reason || 'human requested').slice(0, 200), updated_at: now }, $setOnInsert: { created_at: now } },
     { upsert: true },
   );
+  if (/^\d{8,15}$/.test(String(phone))) {
+    void require('./event-emitter').emit('handoff.started', {
+      phone: String(phone),
+      reason: String(reason || 'human requested').slice(0, 200),
+    }, { idempotencyKey: `handoff:started:${phone}:${now.getTime()}`, source: 'records' });
+  }
 }
 
 async function hasActiveHandoff(phone) {
@@ -440,6 +485,9 @@ async function clearHandoff(phone) {
     { _id: String(phone), status: 'active' },
     { $set: { status: 'resolved', updated_at: new Date() } },
   );
+  if (result.matchedCount && /^\d{8,15}$/.test(String(phone))) {
+    void require('./event-emitter').emit('handoff.resolved', { phone: String(phone) }, { idempotencyKey: `handoff:resolved:${phone}:${Date.now()}`, source: 'records' });
+  }
   return result.matchedCount > 0;
 }
 
@@ -453,6 +501,7 @@ async function optOutContact(phone, source = 'whatsapp_keyword') {
     { $set: { phone: normalized, opted_in: false, opted_out_at: now, opt_out_source: source, updated_at: now }, $setOnInsert: { _id: normalized, created_at: now } },
     { upsert: true },
   );
+  void require('./event-emitter').emit('consent.revoked', { phone: normalized, source }, { idempotencyKey: `consent:revoked:${normalized}:${now.getTime()}`, source: 'records' });
   return true;
 }
 
@@ -480,7 +529,17 @@ async function upsertContact({ phone, name = '', consent = false, tags = [], con
     },
     { upsert: true },
   );
-  return (await mongo.collection('whatsapp_contacts')).findOne({ phone: normalized });
+  const saved = await (await mongo.collection('whatsapp_contacts')).findOne({ phone: normalized });
+  const emitter = require('./event-emitter');
+  void emitter.emit('customer.created', { phone: normalized, name: saved?.name || undefined, source: consentSource }, {
+    idempotencyKey: `customer:created:${normalized}`, source: 'records',
+  });
+  if (consent === true) {
+    void emitter.emit('consent.granted', { phone: normalized, source: consentSource }, {
+      idempotencyKey: `consent:granted:${normalized}:${now.getTime()}`, source: 'records',
+    });
+  }
+  return saved;
 }
 
 async function listContacts({ tag = '', optedInOnly = false, limit = 500 } = {}) {

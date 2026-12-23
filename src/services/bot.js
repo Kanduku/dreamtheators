@@ -23,6 +23,7 @@ const aiLimit = createLimiter(config.aiConcurrency);
 const waLimit = createLimiter(config.waSendConcurrency);
 const currentUserText = new Map();
 const localHandoffs = new Set();
+const fallbackPrompts = new Map();
 
 async function generateReplyLimited(text, from, opts) { return aiLimit(() => ai.generateReply(text, from, opts)); }
 async function safeSendLimited(to, body) { return waLimit(() => safeSend(to, body)); }
@@ -31,6 +32,7 @@ const MAX_NAME_LEN = 80;
 const MAX_MESSAGE_LEN = 1000;
 const MAX_CONTACT_LEN = 120;
 const CURRENT_TEXT_TTL_MS = 10 * 60 * 1000;
+const FALLBACK_PROMPT_TTL_MS = 60 * 60 * 1000;
 
 // In-process rate limit; durable sender ordering is enforced by the Mongo queue worker.
 const RATE_WINDOW_MS = 60 * 1000;
@@ -55,12 +57,30 @@ async function rateLimit(phone) {
 
 function logEvent(event, fields = {}) {
   // Structured log without message content / PII beyond masked phone.
-  const payload = { ts: new Date().toISOString(), event, ...fields };
+  const ctx = typeof replyContext?.getStore === 'function' ? replyContext.getStore() : null;
+  const correlationId = ctx?.correlationId || ctx?.message?.correlation_id || ctx?.message?.correlationId || null;
+  const payload = { ts: new Date().toISOString(), event, ...(correlationId ? { correlationId } : {}), ...fields };
   console.log('[bot] ' + JSON.stringify(payload));
 }
 
 function normalizePhone(value) {
   return String(value || '').replace(/\D/g, '');
+}
+
+function isFallbackDecline(text) {
+  return /^(?:no|nope|nah|no thanks|no thank you|not now|nothing|i(?:'m| am) good|that's all|that is all|never mind|nevermind|ledu|vaddu|oddu)[!. ]*$/i.test(String(text || '').trim());
+}
+
+function rememberFallbackPrompt(phone) {
+  const now = Date.now();
+  for (const [key, value] of fallbackPrompts) {
+    if (now - value.ts > FALLBACK_PROMPT_TTL_MS) fallbackPrompts.delete(key);
+  }
+  if (fallbackPrompts.size >= 2000) {
+    const oldest = [...fallbackPrompts.entries()].sort((a, b) => a[1].ts - b[1].ts);
+    for (const [key] of oldest.slice(0, fallbackPrompts.size - 1999)) fallbackPrompts.delete(key);
+  }
+  fallbackPrompts.set(String(phone), { ts: now });
 }
 
 function isOwner(from) {
@@ -1145,7 +1165,16 @@ async function handleFreeform(to, text, options = {}) {
     if (!config.geminiApiKey) {
       logger.error('ai.missing_gemini_api_key');
     }
-    const reply = await generateReplyLimited(text, to, options);
+    let reply = null;
+    if (mongo.isEnabled()) {
+      try {
+        // Phase 3 narrow delegation hook: proposal-only orchestrator, falls back on null/error.
+        reply = await require('./ai-orchestrator.service').respond(to, text, options);
+      } catch (err) {
+        logger.warn({ err: err.name }, 'ai_orchestrator.delegation_failed');
+      }
+    }
+    if (!reply) reply = await generateReplyLimited(text, to, options);
     if (reply) {
       const metadata = ai.getLastReplyMetadata(to);
       if (metadata?.suggestHumanHandoff) {
@@ -1192,7 +1221,8 @@ async function handleFreeform(to, text, options = {}) {
     reason: fallbackReason,
     suggestedReply: '',
   });
-  await safeSend(to, fallback);
+  const result = await safeSend(to, fallback);
+  if (result?.ok) rememberFallbackPrompt(to);
   return 'human_fallback';
 }
 
@@ -1343,7 +1373,7 @@ async function handleMessage(msg) {
     }
   }
 
-  return limitByKey(msg.from, () => replyContext.run({ sent: false, message: msg }, async () => {
+  return limitByKey(msg.from, () => replyContext.run({ sent: false, message: msg, correlationId: msg?.correlation_id || msg?.correlationId || null }, async () => {
     try {
       return await handleMessageInner(msg);
     } catch (err) {
@@ -1398,6 +1428,16 @@ async function handleMessageInner(msg) {
       return;
     }
 
+    const fallbackPrompt = fallbackPrompts.get(String(to));
+    if (fallbackPrompt && Date.now() - fallbackPrompt.ts <= FALLBACK_PROMPT_TTL_MS && isFallbackDecline(input.text)) {
+      fallbackPrompts.delete(String(to));
+      await safeSend(to, 'Understood. I’ll leave it there. Message me anytime if you need help.', { localize: false });
+      metrics.inc('messagesHandled');
+      logEvent('fallback_declined', { from: maskPhone(to) });
+      return;
+    }
+    fallbackPrompts.delete(String(to));
+
     const limited = await rateLimit(to);
     if (limited !== 'ok') {
       metrics.inc('rateLimited');
@@ -1431,6 +1471,7 @@ async function handleMessageInner(msg) {
       input.text = redactSensitiveText(transcript);
       t = input.text.toLowerCase();
       logEvent('audio_transcribed', { from: maskPhone(to) });
+      try { await require('./event-emitter').emit('voice.note_received', { phone: String(to), transcript_length: input.text.length }, { source: 'bot', idempotencyKey: input.id ? 'voice:' + input.id : undefined }); } catch (err) { logger.warn({ err: err.name }, 'voice_event_emit_failed'); }
       if (config.ownerPhone && !owner) {
         const translation = await ai.translateToEnglish(input.text);
         const translated = translation !== input.text && ai.isEnglishReply(translation);
@@ -1605,8 +1646,10 @@ ${translation.slice(0, 500)}`);
           adminMode: owner,
         };
         outcome = await handleFreeform(to, input.text, options);
-        const followupText = await ai.localizeText('Just checking in. Let me know if you still need help.', getCurrentUserText(to));
-        await followup.schedule(to, followupText);
+        if (outcome !== 'human_fallback' && outcome !== 'urgent_handoff') {
+          const followupText = await ai.localizeText('Just checking in. Let me know if you still need help.', getCurrentUserText(to));
+          await followup.schedule(to, followupText);
+        }
       }
     }
 
@@ -2073,7 +2116,7 @@ module.exports = {
   handleMessage, parseInput, keywordIntent, notifyBookingStatus, resumeAutomatedReplies,
   _test: {
     rateLimit, summary, lastMessages, setRateLimitEnabled, clearRateLimits,
-    clearLocalState: () => { localHandoffs.clear(); currentUserText.clear(); },
+    clearLocalState: () => { localHandoffs.clear(); currentUserText.clear(); fallbackPrompts.clear(); },
     clearReplyClaims: () => replyClaims.clear(),
     containsDateTime, serviceFromRequest, parseReminderDueAt, appointmentFlowGuidance,
     classifyIgnorableMessage,

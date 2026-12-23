@@ -23,6 +23,8 @@ const { createApp } = require('./app');
 const { getProfileIssues } = require('./data/content');
 const followup = require('./services/followup');
 const queue = require('./services/queue');
+const eventEngine = require('./services/event-engine.service');
+const executor = require('./services/workflow-executor.service');
 let httpServer = null;
 let shuttingDown = false;
 
@@ -79,6 +81,11 @@ async function start() {
     phoneNumberIdSuffix: config.phoneNumberId ? String(config.phoneNumberId).slice(-4) : null,
   }, 'service.identity');
   if (mode === 'sqlite') followup.restore();
+  if (mongo.isEnabled()) {
+    eventEngine.registerBuiltins();
+    void executor.recoverStaleRuns().catch((err) => logger.warn({ err: err.name }, 'workflow_engine.recovery_failed'));
+    eventEngine.start();
+  }
   queue.start();
   followup.start();
 
@@ -99,7 +106,7 @@ async function shutdown(signal) {
       resolve();
     }))
     : Promise.resolve();
-  await Promise.all([queue.stop(), followup.stop(), closeHttp]);
+  await Promise.all([eventEngine.stop(), queue.stop(), followup.stop(), closeHttp]);
   await mongo.close();
   db.close();
   logger.info('server.shutdown_complete');

@@ -33,6 +33,11 @@ async function recordUnanswered({ phone, text, category = 'unclear', reason, sug
   };
   try {
     await (await mongo.collection('unanswered_questions')).insertOne(record);
+    const digits = String(phone || '').replace(/\D/g, '');
+    void require('./event-emitter').emit('message.unanswered', {
+      phone: /^\d{8,15}$/.test(digits) ? digits : undefined,
+      question: record.message_text.slice(0, 500),
+    }, { idempotencyKey: `unanswered:${record._id}`, source: 'knowledge' });
     return record._id;
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'learning.unanswered_store_failed');
