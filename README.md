@@ -130,7 +130,7 @@ What it does:
 - Embeddings are cached as `DATA_DIR/rag-index.json`; a source fingerprint causes the index to rebuild when profile, FAQ, or knowledge files change.
 - Strict structured model output (JSON with a reply and correctly typed internal flags) is validated in code; malformed output abstains to the safe fallback. Actions (message save, confirmations, notifications) remain code-controlled.
 - Fixed replies and interactive menu/button text are localized to the user's language when Gemini is available.
-- Keeps short conversation memory (14 messages, 1 hour) + a compact per-user summary stored durably.
+- Uses one recent-turn source for AI conversation history: stored messages are passed as native Gemini user/model turns with speaker and relative-time markers. Repeated text is preserved; message IDs, not message text, identify duplicates. Context is bounded by dropping whole turns rather than truncating message content. MongoDB conversation messages expire after 30 days by default.
 - Handles **voice notes** (Gemini transcription) and replies in the user's language. Owner alerts contain a clearly labeled English translation.
 - Human handoff on urgent requests; business-hours awareness; gentle follow-ups (24h window respected).
 - Smart quick-reply chips only when relevant; sentiment-aware tone.

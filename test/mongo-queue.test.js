@@ -10,6 +10,24 @@ const queue = require('../src/services/queue');
 class EventCollection {
   constructor(events) { this.events = events; }
 
+  find(filter) {
+    let rows = this.events.filter((event) =>
+      event.sender === filter.sender
+      && event.sequence > filter.sequence.$gt
+      && event.status === filter.status,
+    );
+    const cursor = {
+      sort: (spec) => {
+        const [field, direction] = Object.entries(spec)[0];
+        rows = rows.slice().sort((a, b) => direction * (a[field] - b[field]));
+        return cursor;
+      },
+      limit: (count) => { rows = rows.slice(0, count); return cursor; },
+      toArray: async () => rows,
+    };
+    return cursor;
+  }
+
   async findOne(filter) {
     return this.events.find((event) =>
       event.sender === filter.sender
@@ -82,6 +100,72 @@ test('Mongo queue retries failures with exponential backoff and preserves sender
     assert.match(failing.last_error, /Error \(WHATSAPP_SEND_FAILED\)/);
   } finally {
     config.mongoUri = originalUri;
+    mongo.collection = originalCollection;
+    bot.handleMessage = originalHandler;
+  }
+});
+
+test('Mongo queue combines rapid consecutive text messages without losing message IDs', async () => {
+  const originalUri = config.mongoUri;
+  const originalOwnerPhone = config.ownerPhone;
+  const originalCollection = mongo.collection;
+  const originalHandler = bot.handleMessage;
+  const firstAt = Date.now() - 3000;
+  const firstMessage = { from: '919111222333', id: 'wamid.burst.1', type: 'text', text: { body: 'Can I book?' } };
+  const secondMessage = { from: '919111222333', id: 'wamid.burst.2', type: 'text', text: { body: 'Actually, Friday instead.' } };
+  const events = [
+    { _id: 'burst-1', kind: 'wa_message', sender: firstMessage.from, sequence: 1, status: 'pending', attempts: 0, next_run_at: new Date(0), created_at: new Date(firstAt), payload: firstMessage },
+    { _id: 'burst-2', kind: 'wa_message', sender: secondMessage.from, sequence: 2, status: 'pending', attempts: 0, next_run_at: new Date(0), created_at: new Date(firstAt + 1000), payload: secondMessage },
+  ];
+  const eventCollection = new EventCollection(events);
+  const lockCollection = new LockCollection();
+  let received;
+  config.mongoUri = 'mongodb://mock.invalid';
+  config.ownerPhone = '919999999999';
+  mongo.collection = async (name) => name === 'sender_locks' ? lockCollection : eventCollection;
+  bot.handleMessage = async (message) => { received = message; };
+
+  try {
+    await queue._test.processMongoEvent(events[0], eventCollection);
+    assert.equal(received.text.body, 'Can I book?\nActually, Friday instead.');
+    assert.deepEqual(received.burst_messages.map((message) => message.id), ['wamid.burst.1', 'wamid.burst.2']);
+    assert.deepEqual(events.map((event) => event.status), ['done', 'done']);
+  } finally {
+    config.mongoUri = originalUri;
+    config.ownerPhone = originalOwnerPhone;
+    mongo.collection = originalCollection;
+    bot.handleMessage = originalHandler;
+  }
+});
+
+test('Mongo queue leaves text messages outside the 2-second burst window separate', async () => {
+  const originalUri = config.mongoUri;
+  const originalOwnerPhone = config.ownerPhone;
+  const originalCollection = mongo.collection;
+  const originalHandler = bot.handleMessage;
+  const firstAt = Date.now() - 3000;
+  const firstMessage = { from: '919111222333', id: 'wamid.separate.1', type: 'text', text: { body: 'First question?' } };
+  const secondMessage = { from: '919111222333', id: 'wamid.separate.2', type: 'text', text: { body: 'Different question.' } };
+  const events = [
+    { _id: 'separate-1', kind: 'wa_message', sender: firstMessage.from, sequence: 1, status: 'pending', attempts: 0, next_run_at: new Date(0), created_at: new Date(firstAt), payload: firstMessage },
+    { _id: 'separate-2', kind: 'wa_message', sender: secondMessage.from, sequence: 2, status: 'pending', attempts: 0, next_run_at: new Date(0), created_at: new Date(firstAt + 2100), payload: secondMessage },
+  ];
+  const eventCollection = new EventCollection(events);
+  const lockCollection = new LockCollection();
+  let received;
+  config.mongoUri = 'mongodb://mock.invalid';
+  config.ownerPhone = '919999999999';
+  mongo.collection = async (name) => name === 'sender_locks' ? lockCollection : eventCollection;
+  bot.handleMessage = async (message) => { received = message; };
+
+  try {
+    await queue._test.processMongoEvent(events[0], eventCollection);
+    assert.equal(received.text.body, 'First question?');
+    assert.equal(received.burst_messages, undefined);
+    assert.equal(events[1].status, 'pending');
+  } finally {
+    config.mongoUri = originalUri;
+    config.ownerPhone = originalOwnerPhone;
     mongo.collection = originalCollection;
     bot.handleMessage = originalHandler;
   }

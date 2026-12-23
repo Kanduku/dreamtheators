@@ -8,12 +8,14 @@ const bot = require('../services/bot');
 const whatsapp = require('../services/whatsapp');
 const customers = require('../services/customers');
 const { logger } = require('../utils/logger');
+const { maskPhone } = require('../utils/format');
 const { redactSensitiveText } = require('../utils/privacy');
 const { createRateLimit } = require('../middleware/rate-limit.middleware');
 
 const router = express.Router();
 const MAX_CAMPAIGN_RECIPIENTS = 25;
 const MAX_CAMPAIGN_MESSAGE_LENGTH = 1000;
+const WHATSAPP_SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 function normalizePhone(value) {
   if (typeof value !== 'string' || !/^\+?[\d\s().-]+$/.test(value.trim())) return null;
@@ -428,6 +430,89 @@ router.get('/handoffs', async (_req, res) => {
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'admin.handoffs_read_failed');
     return res.status(503).json({ error: 'handoffs_unavailable' });
+  }
+});
+
+router.get('/handoffs/:phone/conversation', async (req, res) => {
+  const phone = normalizePhone(req.params.phone);
+  if (!phone) return res.status(400).json({ error: 'invalid_phone' });
+  try {
+    const handoff = await (await mongo.collection('human_handoffs')).findOne({ _id: phone, status: 'active' });
+    if (!handoff) return res.status(404).json({ error: 'handoff_not_found' });
+    const rows = await records.recentConversation(phone, 20);
+    const lastCustomerMessage = rows.find((row) => row.role === 'user');
+    const lastCustomerAt = lastCustomerMessage?.created_at ? new Date(lastCustomerMessage.created_at) : null;
+    const windowExpiresAt = lastCustomerAt && Number.isFinite(lastCustomerAt.getTime())
+      ? new Date(lastCustomerAt.getTime() + WHATSAPP_SERVICE_WINDOW_MS)
+      : null;
+    return res.json({
+      phone,
+      reason: handoff.reason || 'Customer asked for a person',
+      service_window_open: Boolean(windowExpiresAt && windowExpiresAt.getTime() > Date.now()),
+      service_window_expires_at: windowExpiresAt,
+      messages: rows.reverse().map((row) => ({
+        role: row.role,
+        speaker: row.speaker || (row.role === 'assistant' ? 'bot' : 'customer'),
+        source: row.source || 'text',
+        text: redactSensitiveText(row.text || '').slice(0, 900),
+        created_at: row.created_at,
+      })),
+    });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.handoff_conversation_read_failed');
+    return res.status(503).json({ error: 'handoff_conversation_unavailable' });
+  }
+});
+
+router.post('/handoffs/:phone/reply', async (req, res) => {
+  const phone = normalizePhone(req.params.phone);
+  if (!phone) return res.status(400).json({ error: 'invalid_phone' });
+  const text = redactSensitiveText(typeof req.body?.text === 'string' ? req.body.text : '').trim();
+  if (!text || text.length > MAX_CAMPAIGN_MESSAGE_LENGTH) return res.status(400).json({ error: 'invalid_reply' });
+  try {
+    const handoff = await (await mongo.collection('human_handoffs')).findOne({ _id: phone, status: 'active' });
+    if (!handoff) return res.status(404).json({ error: 'handoff_not_found' });
+    const recent = await records.recentConversation(phone, 100);
+    const lastCustomerMessage = recent.find((row) => row.role === 'user');
+    const lastCustomerAt = lastCustomerMessage?.created_at ? new Date(lastCustomerMessage.created_at).getTime() : NaN;
+    if (!Number.isFinite(lastCustomerAt) || Date.now() - lastCustomerAt < 0 || Date.now() - lastCustomerAt >= WHATSAPP_SERVICE_WINDOW_MS) {
+      return res.status(409).json({ error: 'service_window_closed' });
+    }
+
+    const result = await whatsapp.text(phone, text);
+    if (!result.ok) {
+      logger.warn({ phone: maskPhone(phone), status: result.results?.find((item) => !item.ok)?.status }, 'admin.handoff_reply_send_failed');
+      return res.status(502).json({ error: 'whatsapp_send_failed' });
+    }
+
+    const message = {
+      role: 'assistant',
+      speaker: 'owner',
+      source: 'owner_dashboard',
+      text,
+      created_at: new Date(),
+      message_id: result.waMessageIds?.[0] || null,
+    };
+    try {
+      const recorded = await records.recordConversation(phone, 'assistant', text, {
+        messageId: message.message_id,
+        speaker: 'owner',
+        source: 'owner_dashboard',
+      });
+      if (!recorded) throw new Error('conversation_record_rejected');
+    } catch (err) {
+      logger.error({ err: err.name, code: err.code, phone: maskPhone(phone) }, 'admin.handoff_reply_sent_but_not_recorded');
+      return res.status(202).json({ ok: true, recorded: false, message });
+    }
+    try {
+      await records.logAudit('owner_customer_reply_sent', { phone, message_id: message.message_id || undefined });
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'admin.handoff_reply_audit_failed');
+    }
+    return res.json({ ok: true, recorded: true, message });
+  } catch (err) {
+    logger.error({ err: err.name, code: err.code }, 'admin.handoff_reply_failed');
+    return res.status(503).json({ error: 'handoff_reply_failed' });
   }
 });
 

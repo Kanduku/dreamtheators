@@ -1,25 +1,27 @@
-const { PROFILE } = require('./content');
+const { PROFILE, text } = require('./content');
 
 const FAQ = [
   {
     q: 'Who are you?',
-    a: () => `${PROFILE.ownerName} (${PROFILE.role}, ${PROFILE.location}). ${PROFILE.about}`,
+    a: () => text.identity,
   },
   {
     q: 'What do you do?',
-    a: () => "I answer questions about the owner's work, projects, and contact details; pass along messages; and collect appointment requests. Send a preferred date and time for an appointment — the owner must confirm it.",
+    a: () => text.help(),
   },
   {
     q: 'How can I contact you?',
-    a: () => `Email: ${PROFILE.contact.email}. Website: ${PROFILE.contact.website}. You can also type "message" to leave a note.`,
+    a: () => text.contact(),
   },
   {
     q: 'When are you available?',
-    a: () => 'I check messages here as they arrive and reply as soon as I can. For an appointment, send your preferred date and time; the owner must confirm the slot.',
+    a: () => `${PROFILE.availability || 'I don’t have confirmed reply hours to share.'} For an appointment, send your preferred date and time; Nagendra must confirm the slot.`,
   },
   {
     q: 'Pricing',
-    a: () => 'Pricing depends on the project scope. I can pass your requirements to the owner for an accurate quote.',
+    a: () => PROFILE.pricing
+      ? `The verified pricing information I have is: ${typeof PROFILE.pricing === 'string' ? PROFILE.pricing : JSON.stringify(PROFILE.pricing)}`
+      : 'I don’t have verified pricing information. I can pass your question to Nagendra for a current quote.',
   },
   {
     q: 'What you do not offer',

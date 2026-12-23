@@ -28,6 +28,7 @@ Migration `scripts/migrations/004-ai-knowledge-seed.js` installs approved `custo
 - `GET /ai/agents`, `GET /ai/tools`, `POST /ai/assess`
 - `GET /ai/decisions`, `GET /ai/decisions/:id`, `POST /ai/decisions/:id/authorize`, `POST /ai/decisions/:id/reject`, `GET /ai/actions`
 - `GET/POST /ai/memory`, `POST /ai/memory/:id/correct`, `DELETE /ai/memory/:id`
+- `GET /unanswered`, `POST /unanswered/:id/approve` (owner-reviewed answers become approved knowledge and reply-feedback records)
 - `GET /ai/knowledge`, `POST /ai/knowledge`, `POST /ai/knowledge/retrieve`, `GET /ai/knowledge/stale`, `POST /ai/knowledge/:id/stale`
 - `GET /ai/evaluations`
 - `GET /ai/approvals`, `POST /ai/approvals/:id/approve`, `POST /ai/approvals/:id/reject` (shared Phase 2 approval inbox, scoped to `workflow_id: 'ai_orchestrator'`)
@@ -39,6 +40,7 @@ Migration `scripts/migrations/004-ai-knowledge-seed.js` installs approved `custo
 - Prompt injection blocks before any model/tool call and returns a refusal with human-handoff metadata.
 - Hallucinated success claims ("booking confirmed", "campaign sent", "payment received", "approval granted", "data deleted") are blocked and stripped from replies.
 - Estimates are explicitly labeled as unverified; AI memory assumptions are never verified or customer-visible.
+- Customer replies use only verified `customer_accessible` memory; the latest customer correction takes precedence. If an orchestrator proposal has no reply, the Gemini fallback receives the same bounded, audience-filtered memory.
 - Approval decisions, tool executions, memory changes, and decisions are recorded in `audit_logs` with masked phones and redacted text.
 - Data-deletion governance (`governance.js`) also soft-deletes `ai_memory` and anonymizes `ai_decisions` for the erased phone.
 

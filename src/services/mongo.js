@@ -92,6 +92,7 @@ async function connect() {
         nextDatabase.collection('approved_knowledge').createIndex({ normalized_question: 1 }, { unique: true }),
         nextDatabase.collection('saved_items').createIndex({ phone: 1, kind: 1, status: 1, created_at: -1 }),
         nextDatabase.collection('conversation_messages').createIndex({ phone: 1, created_at: -1 }),
+        nextDatabase.collection('conversation_messages').createIndex({ message_id: 1 }, { unique: true, sparse: true }),
         nextDatabase.collection('conversation_messages').createIndex(
           { created_at: 1 },
           { expireAfterSeconds: Math.max(1, Number(config.messageRetentionDays) || 30) * 24 * 60 * 60 },

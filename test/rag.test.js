@@ -17,7 +17,7 @@ test('knowledge chunks stay bounded and retain overlap', () => {
 
 test('RAG documents include approved facts and filter sample profile placeholders', () => {
   const docs = rag._test.createDocuments();
-  assert.ok(docs.some((doc) => /pricing depends on the project scope/i.test(doc.text)));
+  assert.ok(docs.some((doc) => /don’t have verified pricing information/i.test(doc.text)));
   assert.ok(docs.every((doc) => !/Your Name|your@email\.com|your-website\.com|Project One|XXXXXXXX/i.test(doc.text)));
 });
 

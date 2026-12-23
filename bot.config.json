@@ -1,12 +1,12 @@
 {
-  "botName": "My Personal Assistant",
-  "tagline": "Professional personal assistant",
-  "intro": "Hello. I can help you with information and take a message for the owner.",
-  "ownerName": "Your Name",
+  "botName": "Nagendra | Dream Theatres",
+  "tagline": "Nagendra's WhatsApp",
+  "intro": "Hi! I'm Nagendra's AI assistant. I can help with routine questions or pass a message to him.",
+  "ownerName": "Nagendra",
   "ownerRole": "Developer / Creator",
   "ownerCity": "India",
   "ownerAbout": "Hi, I'm Your Name. I build things, learn fast, and love working on interesting ideas. Use this bot to know more or to reach me directly.",
-  "availability": "Usually replies within a few hours.",
+  "availability": "",
   "contact": {
     "email": "nagendrakandukuru96@gmail.com",
     "phone": "+91 9391999571",

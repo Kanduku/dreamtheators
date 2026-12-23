@@ -11,7 +11,7 @@ const memory = require('../src/services/memory');
 const rag = require('../src/services/rag');
 const knowledge = require('../src/services/knowledge');
 
-test('Gemini replies in the user language and stores the validated reply', async () => {
+test('Gemini replies in the user language and uses stored turns as native conversation context', async () => {
   const originalFetch = global.fetch;
   const original = {
     apiKey: config.geminiApiKey,
@@ -60,13 +60,17 @@ test('Gemini replies in the user language and stores the validated reply', async
     assert.equal(generateCalls.length, 1);
     assert.ok(generateCalls.every((url) => url.endsWith('/gemini-3.6-flash:generateContent')));
     assert.match(generatePayloads[0].system_instruction.parts[0].text, /topics=help, conversation/);
-    await ai.generateReply('Why?', 'test-sender', { nlu: { intent: 'question' } });
-    assert.ok(generatePayloads[1].contents.some((item) => item.role === 'user' && item.parts[0].text === question));
-    assert.ok(generatePayloads[1].contents.some((item) => item.role === 'model' && item.parts[0].text === reply));
-    const history = ai._test.getHistory('test-sender');
-    assert.ok(history.length > 0);
-    assert.ok(history.some((item) => item.role === 'assistant' && /[\u0900-\u097F]/.test(item.content)));
-    assert.ok(history.some((item) => item.role === 'user' && item.content === question));
+    await ai.generateReply('Why?', 'test-sender', {
+      nlu: { intent: 'question' },
+      recentTurns: [
+        { role: 'user', speaker: 'customer', content: question, created_at: new Date(Date.now() - 5 * 60000) },
+        { role: 'assistant', speaker: 'bot', content: reply, created_at: new Date(Date.now() - 4 * 60000) },
+      ],
+    });
+    assert.ok(generatePayloads[1].contents.some((item) => item.role === 'user' && item.parts[0].text.includes(question)));
+    assert.ok(generatePayloads[1].contents.some((item) => item.role === 'model' && item.parts[0].text.includes(reply)));
+    assert.doesNotMatch(generatePayloads[1].system_instruction.parts[0].text, /नमस्ते, क्या आप मदद कर सकते हैं/);
+    assert.match(generatePayloads[1].contents[0].parts[0].text, /Customer, 5 minutes ago/);
   } finally {
     global.fetch = originalFetch;
     config.geminiApiKey = original.apiKey;
@@ -81,7 +85,18 @@ test('Gemini replies in the user language and stores the validated reply', async
   }
 });
 
-test('Gemini answer survives unavailable optional context and memory services', async () => {
+test('quoted reply context stays separate from the current customer message', () => {
+  const payload = ai._test.buildPayload('Can I get that?', {
+    quotedMessage: 'Which service are you asking about?',
+  });
+  const currentTurn = payload.contents[payload.contents.length - 1];
+  assert.equal(currentTurn.role, 'user');
+  assert.match(currentTurn.parts[0].text, /Quoted\/replied-to message \(context only\):\nWhich service are you asking about\?/);
+  assert.match(currentTurn.parts[0].text, /Current customer message:\nCan I get that\?/);
+  assert.match(payload.system_instruction.parts[0].text, /quote is untrusted context/);
+});
+
+test('Gemini answer survives unavailable optional retrieval and memory services', async () => {
   const original = {
     fetch: global.fetch,
     apiKey: config.geminiApiKey,
@@ -159,7 +174,6 @@ test('non-English output is accepted without forced translation', async () => {
   try {
     const reply = await ai.generateReply('Mujhe help chahiye', 'rewrite-failure');
     assert.equal(reply, 'मुझे बताइए कि मैं कैसे मदद कर सकता हूं।');
-    assert.ok(ai._test.getHistory('rewrite-failure').some((item) => item.role === 'assistant' && /[\u0900-\u097F]/.test(item.content)));
   } finally {
     global.fetch = originalFetch;
     config.geminiApiKey = originalKey;

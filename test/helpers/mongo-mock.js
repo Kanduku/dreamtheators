@@ -120,7 +120,11 @@ class Collection {
   }
 
   async insertOne(document) {
-    if (this.rows.some((row) => row._id === document._id)) {
+    const duplicateId = document._id !== undefined && this.rows.some((row) => row._id === document._id);
+    const duplicateMessageId = this.name === 'conversation_messages'
+      && document.message_id !== undefined
+      && this.rows.some((row) => row.message_id === document.message_id);
+    if (duplicateId || duplicateMessageId) {
       const err = new Error('duplicate key error');
       err.code = 11000;
       throw err;

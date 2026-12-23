@@ -6,6 +6,7 @@ const http = require('node:http');
 const config = require('../src/config');
 const eventEngine = require('../src/services/event-engine.service');
 const realtime = require('../src/services/realtime.service');
+const whatsapp = require('../src/services/whatsapp');
 const { createApp } = require('../src/app');
 const { setupMongoMock } = require('./helpers/mongo-mock');
 
@@ -167,6 +168,73 @@ test('Phase 4 dashboard endpoints expose finance, tasks, team, reminders, and mo
       assert.ok(monitoring.body.events);
       assert.ok(mock.collections.has('team_members'));
     } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+test('handoff dashboard replies are owner-authored, recorded, and respect the WhatsApp service window', async () => {
+  await withMock(async (mock) => {
+    const originalText = whatsapp.text;
+    const sent = [];
+    whatsapp.text = async (phone, text) => {
+      sent.push({ phone, text });
+      return { ok: true, waMessageIds: ['wamid.owner-reply'] };
+    };
+    const app = createApp();
+    const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const auth = { Authorization: `Bearer ${config.adminDashboardToken}` };
+    const phone = '919876543210';
+    try {
+      await mock.collections.get('human_handoffs').insertOne({
+        _id: phone,
+        status: 'active',
+        reason: 'Customer requested a person',
+        updated_at: new Date(),
+      });
+      await mock.collections.get('conversation_messages').insertOne({
+        phone,
+        role: 'user',
+        speaker: 'customer',
+        source: 'text',
+        text: 'Can you check my appointment?',
+        created_at: new Date(Date.now() - 60_000),
+      });
+
+      const context = await request(server, 'GET', `/api/admin/handoffs/${phone}/conversation`, null, auth);
+      assert.equal(context.status, 200);
+      assert.equal(context.body.service_window_open, true);
+      assert.equal(context.body.messages[0].speaker, 'customer');
+
+      const reply = await request(server, 'POST', `/api/admin/handoffs/${phone}/reply`, { text: 'I’ll check that for you.' }, auth);
+      assert.equal(reply.status, 200);
+      assert.equal(reply.body.recorded, true);
+      assert.deepEqual(sent, [{ phone, text: 'I’ll check that for you.' }]);
+      const saved = await mock.collections.get('conversation_messages').findOne({ message_id: 'wamid.owner-reply' });
+      assert.equal(saved.speaker, 'owner');
+      assert.equal(saved.source, 'owner_dashboard');
+      assert.equal((await mock.collections.get('human_handoffs').findOne({ _id: phone })).status, 'active');
+
+      await mock.collections.get('conversation_messages').insertOne({
+        phone: '919876543211',
+        role: 'user',
+        speaker: 'customer',
+        source: 'text',
+        text: 'Old message',
+        created_at: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      });
+      await mock.collections.get('human_handoffs').insertOne({
+        _id: '919876543211',
+        status: 'active',
+        reason: 'Customer requested a person',
+        updated_at: new Date(),
+      });
+      const expired = await request(server, 'POST', '/api/admin/handoffs/919876543211/reply', { text: 'A late reply' }, auth);
+      assert.equal(expired.status, 409);
+      assert.equal(expired.body.error, 'service_window_closed');
+      assert.equal(sent.length, 1);
+    } finally {
+      whatsapp.text = originalText;
       await new Promise((resolve) => server.close(resolve));
     }
   });

@@ -462,7 +462,7 @@ test('agent registry declares Master plus 10 specialists with strict tool allowl
 });
 
 test('Phase 3 admin endpoints enforce bearer auth and expose the full AI lifecycle', async () => {
-  await withMock(async () => {
+  await withMock(async (mock) => {
     config.aiEnabled = true;
     config.geminiApiKey = 'test-key';
     ai.callGeminiStructured = async () => ({
@@ -487,6 +487,24 @@ test('Phase 3 admin endpoints enforce bearer auth and expose the full AI lifecyc
       assert.equal(corrected.body.value, 'English');
       assert.equal((await request(server, 'DELETE', `/api/admin/ai/memory/${memory.body._id}`, {}, auth)).status, 200);
       assert.equal((await request(server, 'POST', '/api/admin/ai/memory', { layer: 'profile', key: 'x', value: 'y', source: 'ai_observation', status: 'verified', phone: PHONE }, auth)).status, 201);
+
+      await mock.collections.get('unanswered_questions').insertOne({
+        _id: 'question-1',
+        status: 'pending',
+        message_text: 'When are you available?',
+        created_at: new Date(),
+      });
+      const unanswered = await request(server, 'GET', '/api/admin/unanswered', null, auth);
+      assert.equal(unanswered.status, 200);
+      assert.equal(unanswered.body[0]._id, 'question-1');
+      assert.equal((await request(server, 'POST', '/api/admin/unanswered/question-1/approve', {}, auth)).status, 400);
+      const approvedAnswer = await request(server, 'POST', '/api/admin/unanswered/question-1/approve', {
+        answer: 'Please share a preferred time.',
+      }, auth);
+      assert.equal(approvedAnswer.status, 200);
+      assert.equal(approvedAnswer.body.answer, 'Please share a preferred time.');
+      assert.equal((await mock.collections.get('unanswered_questions').findOne({ _id: 'question-1' })).status, 'approved');
+      assert.equal(await mock.collections.get('reply_feedback').countDocuments({ type: 'owner_approved_answer' }), 1);
 
       const knowledge = await request(server, 'POST', '/api/admin/ai/knowledge', {
         source: 'manual:hours', title: 'Hours', content: 'Owner confirms all appointments.', visibility: 'customer_accessible',
@@ -532,6 +550,10 @@ test('bot delegation hook uses orchestrator with MongoDB and preserves legacy Ge
     bot._test.clearLocalState();
     sessions._test.clearAll();
     ai._test.clearHistory('911234567890');
+    await memoryManager.remember({
+      phone: '911234567890', layer: 'preference', key: 'preferred_language',
+      value: 'Telugu', source: 'owner', visibility: 'customer_accessible',
+    });
     wa.text = async (to, body) => { calls.push({ to, body }); return { ok: true }; };
     wa.markRead = async () => ({ ok: true });
     wa.list = async () => ({ ok: true });
@@ -548,10 +570,19 @@ test('bot delegation hook uses orchestrator with MongoDB and preserves legacy Ge
       assert.equal(decisions.length, 1);
       assert.equal(decisions[0].audience, 'customer');
 
-      mongo.isEnabled = () => false;
-      ai.generateReply = async () => 'Legacy Gemini fallback reply';
+      let customerMemory = '';
+      ai.callGeminiStructured = async () => ({
+        summary: 'No orchestrated reply', reason: 'Legacy reply needed', confidence: 0.6,
+        evidence: [], expected_benefit: '', suggested_action: null, risk: 'low',
+        needs_human_handoff: false, reply: '',
+      });
+      ai.generateReply = async (_text, _phone, options) => {
+        customerMemory = options.customerMemory;
+        return 'Legacy Gemini fallback reply';
+      };
       await bot.handleMessage({ from: '911234567890', id: 'wamid.phase3.2', type: 'text', text: { body: 'another unusual question about telescopes?' } });
       assert.ok(calls.some((c) => c.to === '911234567890' && c.body.includes('Legacy Gemini fallback reply')));
+      assert.match(customerMemory, /preferred_language: Telugu/);
     } finally {
       wa.text = orig.text;
       wa.markRead = orig.markRead;

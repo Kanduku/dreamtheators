@@ -86,26 +86,37 @@ async function getPreferences(phone) {
   return Array.isArray(record?.preferences) ? record.preferences : [];
 }
 
-async function recordConversation(phone, role, text) {
+async function recordConversation(phone, role, text, options = {}) {
   if (!mongo.isEnabled()) return false;
   const content = redactSensitiveText(text).trim().slice(0, 900);
   if (!content) return false;
   const createdAt = new Date();
-  await (await mongo.collection('conversation_messages')).insertOne({
+  const normalizedRole = role === 'assistant' ? 'assistant' : 'user';
+  const row = {
     phone: String(phone),
-    role: role === 'assistant' ? 'assistant' : 'user',
+    role: normalizedRole,
+    speaker: options.speaker || (normalizedRole === 'assistant' ? 'bot' : 'customer'),
+    source: options.source || 'text',
     text: content,
     created_at: createdAt,
-  });
+    ...(options.messageId && { message_id: String(options.messageId) }),
+    ...(options.turnId && { turn_id: String(options.turnId) }),
+  };
+  try {
+    await (await mongo.collection('conversation_messages')).insertOne(row);
+  } catch (err) {
+    if (err.code === 11000 && options.messageId) return false;
+    throw err;
+  }
   const emitter = require('./event-emitter');
   const safePhone = String(phone || '').replace(/\D/g, '');
   if (/^\d{8,15}$/.test(safePhone)) {
     void emitter.emit(
-      role === 'assistant' ? 'message.sent' : 'message.received',
-      role === 'assistant'
-        ? { phone: safePhone, kind: 'assistant' }
+      normalizedRole === 'assistant' ? 'message.sent' : 'message.received',
+      normalizedRole === 'assistant'
+        ? { phone: safePhone, kind: row.speaker }
         : { phone: safePhone, intent: 'freeform' },
-      { idempotencyKey: `conversation:${role}:${safePhone}:${createdAt.getTime()}`, source: 'records' },
+      { idempotencyKey: `conversation:${safePhone}:${options.messageId || row.turn_id || createdAt.getTime()}`, source: 'records' },
     );
   }
   return true;
@@ -114,9 +125,9 @@ async function recordConversation(phone, role, text) {
 async function recentConversation(phone, limit = 8) {
   requireMongo();
   return (await mongo.collection('conversation_messages'))
-    .find({ phone: String(phone) }, { projection: { role: 1, text: 1, created_at: 1 } })
-    .sort({ created_at: -1 })
-    .limit(Math.min(12, Math.max(1, Number(limit) || 8)))
+    .find({ phone: String(phone) }, { projection: { role: 1, speaker: 1, source: 1, text: 1, created_at: 1, message_id: 1, turn_id: 1 } })
+    .sort({ created_at: -1, _id: -1 })
+    .limit(Math.min(100, Math.max(1, Number(limit) || 8)))
     .toArray();
 }
 

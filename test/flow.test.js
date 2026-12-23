@@ -102,7 +102,7 @@ test('menu intent sends a list and marks read', async () => {
   const list = calls.find((c) => c.type === 'list');
   assert.ok(list);
   assert.equal(list.to, USER);
-  assert.match(list.opts.body, /Personal Assistant/i);
+  assert.match(list.opts.body, /Nagendra's AI assistant/i);
 });
 
 test('owner-only expense logging persists complete details and asks for missing details', async () => {
@@ -245,7 +245,8 @@ test('menu selections return their matching content without exposing profile pla
   await bot.handleMessage(interactive(USER, 'about', 'About'));
   const about = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
   assert.ok(about);
-  assert.match(about.body, /ABOUT/);
+  assert.match(about.body, /Nagendra/);
+  assert.doesNotMatch(about.body, /━━|ABOUT/);
   assert.doesNotMatch(about.body, /Your Name|Usually replies within a few hours/i);
 
   await bot.handleMessage(interactive(USER, 'projects', 'Projects'));
@@ -257,8 +258,34 @@ test('menu selections return their matching content without exposing profile pla
   await bot.handleMessage(interactive(USER, 'contact', 'Contact'));
   const contact = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
   assert.ok(contact);
-  assert.match(contact.body, /CONTACT/);
+  assert.match(contact.body, /nagendrakandukuru96@gmail.com/i);
   assert.doesNotMatch(contact.body, /undefined|null/);
+});
+
+test('identity questions receive the same honest assistant disclosure', async () => {
+  await bot.handleMessage(msg(USER, 'Are you a real person?', 'wamid.identity-check'));
+  const reply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+  assert.match(reply.body, /AI assistant on Nagendra’s WhatsApp, not a person/i);
+});
+
+test('greetings stay concise and closing thanks do not schedule a follow-up', async () => {
+  const originalSchedule = followup.schedule;
+  let scheduled = 0;
+  followup.schedule = async () => { scheduled += 1; };
+  try {
+    await bot.handleMessage(msg(USER, 'Hi', 'wamid.simple-greeting'));
+    let reply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(reply.body, /Nagendra’s AI assistant/i);
+    assert.equal(calls.some((call) => call.type === 'list' && call.to === USER), false);
+
+    await bot.handleMessage(msg(USER, 'Thanks', 'wamid.closing-thanks'));
+    reply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
+    assert.match(reply.body, /You’re welcome/i);
+    assert.equal(scheduled, 0);
+  } finally {
+    followup.schedule = originalSchedule;
+  }
+
 });
 
 test('leave-a-message flow saves submission and notifies owner', async () => {
@@ -510,9 +537,9 @@ test('unknown free-form message gets a human reply (no AI configured)', async ()
 
 test('greetings, capability questions, and name questions get distinct direct replies without AI', async () => {
   const inputs = [
-    { text: 'Hi', id: 'wamid.direct1', pattern: /Hi! What would you like to know\?/i },
-    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /answer questions about the owner's work, projects, and contact details/i },
-    { text: 'Name', id: 'wamid.direct3', pattern: /help on behalf of the owner/i },
+    { text: 'Hi', id: 'wamid.direct1', pattern: /Nagendra’s AI assistant/i },
+    { text: 'What do you do for me?', id: 'wamid.direct2', pattern: /ask me about Nagendra’s work or projects.*pass him a message/i },
+    { text: 'Name', id: 'wamid.direct3', pattern: /AI assistant on Nagendra’s WhatsApp/i },
   ];
 
   for (const input of inputs) {
@@ -529,13 +556,13 @@ test('greetings, capability questions, and name questions get distinct direct re
 
 test('common typo, location, conversation, and availability questions get grounded direct answers', async () => {
   const inputs = [
-    { text: 'What ca you do for me?', pattern: /answer questions about the owner's work, projects, and contact details/i },
-    { text: 'What doyou do?', pattern: /answer questions about the owner's work, projects, and contact details/i },
-    { text: 'Where are you?', pattern: /profile lists India; no city or live location is available/i },
-    { text: 'Where are you now?', pattern: /profile lists India; no city or live location is available/i },
-    { text: 'Ekkada unnaru?', pattern: /profile lists India; no city or live location is available/i },
+    { text: 'What ca you do for me?', pattern: /ask me about Nagendra’s work or projects.*pass him a message/i },
+    { text: 'What doyou do?', pattern: /ask me about Nagendra’s work or projects.*pass him a message/i },
+    { text: 'Where are you?', pattern: /Nagendra’s profile lists India; no city or live location is available/i },
+    { text: 'Where are you now?', pattern: /can’t see Nagendra’s live location.*profile lists India/i },
+    { text: 'Ekkada unnaru?', pattern: /Nagendra’s profile lists India; no city or live location is available/i },
     { text: 'I want to talk with you', pattern: /what would you like to talk about/i },
-    { text: 'Which time are you available?', pattern: /preferred date and time.*owner must confirm/i },
+    { text: 'Which time are you available?', pattern: /don’t have confirmed reply hours.*preferred date and time.*Nagendra must confirm/i },
   ];
   for (const [index, input] of inputs.entries()) {
     await bot.handleMessage(msg(USER, input.text, `wamid.common-${index}`));
@@ -549,7 +576,7 @@ test('common typo, location, conversation, and availability questions get ground
 test('short Telugu replies are handled directly and follow-ups receive recent local context', async () => {
   await bot.handleMessage(msg(USER, 'enti bro', 'wamid.telugu-smalltalk'));
   let reply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(reply.body, /I’m here and ready to help/i);
+  assert.match(reply.body, /I’m here to help/i);
 
   await bot.handleMessage(msg(USER, 'Ekkadunnav?', 'wamid.telugu-location-no-space'));
   reply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
@@ -562,8 +589,36 @@ test('short Telugu replies are handled directly and follow-ups receive recent lo
     observedOptions = options;
     return 'The profile only lists India, not a live location.';
   };
+  await bot.handleMessage(msg(USER, 'Where are you now?', 'wamid.local-context-location-repeat'));
   await bot.handleMessage(msg(USER, 'Why?', 'wamid.local-context-why'));
-  assert.match(observedOptions.conversationContext, /Assistant: The owner’s profile lists India/i);
+  const previousMessages = observedOptions.recentTurns.map((turn) => turn.content);
+  assert.ok(previousMessages.filter((content) => content === 'Where are you now?').length >= 2);
+  assert.ok(previousMessages.some((content) => /profile lists India/i.test(content)));
+});
+
+test('rapid text bursts get one reply while each customer message remains in history', async () => {
+  let followupTurns;
+  ai.generateReply = async (text, _phone, options) => {
+    if (text === 'One more detail?') followupTurns = options.recentTurns;
+    return 'I’ll answer that directly.';
+  };
+  await bot.handleMessage({
+    from: USER,
+    id: 'wamid.burst.1',
+    type: 'text',
+    text: { body: 'What is a quantum telescope?\nAlso, explain how the lens works.' },
+    burst_messages: [
+      { from: USER, id: 'wamid.burst.1', type: 'text', text: { body: 'What is a quantum telescope?' } },
+      { from: USER, id: 'wamid.burst.2', type: 'text', text: { body: 'Also, explain how the lens works.' } },
+    ],
+  });
+  assert.equal(calls.filter((call) => call.type === 'text' && call.to === USER).length, 1);
+
+  await bot.handleMessage(msg(USER, 'One more detail?', 'wamid.burst.followup'));
+  const history = followupTurns.map((turn) => turn.content);
+  assert.ok(history.includes('What is a quantum telescope?'));
+  assert.ok(history.includes('Also, explain how the lens works.'));
+  assert.ok(!history.includes('What is a quantum telescope?\nAlso, explain how the lens works.'));
 });
 
 test('low-confidence freeform messages use the intent engine without MongoDB', async () => {
@@ -610,13 +665,14 @@ test('owner work and follow-up questions use profile facts instead of the generi
   await bot.handleMessage(msg(USER, 'What do you do for work?', 'wamid.work1'));
   const workReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
   assert.ok(workReply);
-  assert.match(workReply.body, /Developer \/ Creator/i);
+  assert.match(workReply.body, /don’t have verified details about his work to share yet/i);
+  assert.doesNotMatch(workReply.body, /Developer \/ Creator|Your Name/i);
   assert.doesNotMatch(workReply.body, /I can share information about the owner's work and projects/i);
 
   await bot.handleMessage(msg(USER, 'What more?', 'wamid.work2'));
   const followupReply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
   assert.ok(followupReply);
-  assert.match(followupReply.body, /verified project details/i);
+  assert.match(followupReply.body, /verified details about the owner's work or contact information/i);
   assert.doesNotMatch(followupReply.body, /not able to answer that confidently/i);
 });
 
@@ -893,7 +949,7 @@ test('repeated greeting, punctuation-only messages, and fallback why get useful 
 
   await bot.handleMessage(msg(USER, 'Hi! How can I help? You can ask about the owner’s work, projects, or contact details.', 'wamid.conversation-greeting'));
   let reply = calls.filter((call) => call.type === 'text' && call.to === USER).pop();
-  assert.match(reply.body, /I’m here to help\. What would you like to know/i);
+  assert.match(reply.body, /Nagendra’s AI assistant/i);
 
   const repliesBeforePunctuation = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type)).length;
   await bot.handleMessage(msg(USER, '.', 'wamid.conversation-dot'));
@@ -969,11 +1025,11 @@ test('AI-disabled fallbacks log a safe reason and never include the API key', as
 });
 
 test('smalltalk is handled conversationally', async () => {
-  ai.generateReply = async () => 'Anytime 😊 What else is up?';
+  ai.generateReply = async () => { throw new Error('thanks should not call AI'); };
   await bot.handleMessage(msg(USER, 'thanks!', 'wamid.t1'));
   const reply = calls.find((c) => c.type === 'text' && c.to === USER);
   assert.ok(reply);
-  assert.match(reply.body, /Anytime/);
+  assert.match(reply.body, /You’re welcome/i);
 });
 
 test('rapid messages are not silently dropped', async () => {
@@ -1032,19 +1088,25 @@ test('messages with a text body but missing or odd type are handled as text', as
   assert.ok(calls.some((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type)));
 });
 
-test('quoted reply text is included instead of being treated as unsupported', async () => {
+test('quoted reply text provides context without changing the customer message', async () => {
   const message = {
     from: USER,
     id: 'wamid.quoted-text',
     type: 'text',
-    text: { body: 'Yes' },
+    text: { body: 'Could you explain this?' },
     context: { quoted: { body: 'Which service is this for?' } },
   };
   const parsed = bot.parseInput(message);
-  assert.match(parsed.text, /Which service is this for\?/);
-  assert.match(parsed.text, /Yes/);
+  assert.equal(parsed.text, 'Could you explain this?');
+  assert.equal(parsed.quotedText, 'Which service is this for?');
 
+  let receivedOptions;
+  ai.generateReply = async (_text, _to, options) => {
+    receivedOptions = options;
+    return 'Sure, I can explain.';
+  };
   await bot.handleMessage(message);
+  assert.equal(receivedOptions.quotedMessage, 'Which service is this for?');
   assert.ok(!calls.some((call) => /I can only read text or voice notes/i.test(call.body)));
   assert.ok(calls.some((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type)));
 });
@@ -1126,8 +1188,8 @@ test('exact logged sequence gets one intended response per message', async () =>
   const replies = calls.filter((call) => call.to === USER && ['text', 'list', 'buttons'].includes(call.type));
   assert.equal(replies.length, 4);
   assert.match(replyBody(replies[0]), /Hi!/);
-  assert.match(replyBody(replies[1]), /owner's work, projects, and contact details/i);
-  assert.match(replyBody(replies[2]), /preferred date and time.*owner must confirm/i);
+  assert.match(replyBody(replies[1]), /ask me about Nagendra’s work or projects.*pass him a message/i);
+  assert.match(replyBody(replies[2]), /preferred date and time.*Nagendra must confirm/i);
   assert.match(replyBody(replies[3]), /flagged this as urgent.*paused automated replies/i);
 
   const ownerNotices = calls.filter((call) => call.type === 'text' && call.to === config.ownerPhone);

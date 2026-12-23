@@ -12,6 +12,9 @@ const observability = require('./observability.service');
 const MAX_ATTEMPTS = 8;
 const POLL_INTERVAL_MS = 500;
 const LOCK_TTL_MS = 120000;
+const BURST_WINDOW_MS = 2000;
+const MAX_BURST_MESSAGES = 10;
+const MAX_BURST_TEXT_CHARS = 4000;
 let timer = null;
 let workerInterval = null;
 let draining = false;
@@ -48,6 +51,64 @@ async function writeJsonl(file, rows) {
 
 function eventId(msg) {
   return msg?.id ? `wa:${String(msg.id)}` : `wa:anonymous:${randomUUID()}`;
+}
+
+function burstText(message) {
+  return message?.type === 'text' && typeof message.text?.body === 'string'
+    ? message.text.body.trim()
+    : '';
+}
+
+function isBurstCandidate(message) {
+  const text = burstText(message);
+  if (!text || message.context || text.length > MAX_BURST_TEXT_CHARS || text.startsWith('/')) return false;
+  return !/^(?:stop|unsubscribe|cancel messages|opt out|remove me|no more messages|do not message me|don't message me|cancel|exit|reset|menu|help|about|projects|contact|message)[!. ]*$/i.test(text);
+}
+
+async function collectBurstEvents(event, events) {
+  if (event.kind !== 'wa_message' || !isBurstCandidate(event.payload)) return [];
+  const ownerPhone = String(config.ownerPhone || '').replace(/\D/g, '');
+  if (ownerPhone && String(event.sender || '').replace(/\D/g, '') === ownerPhone) return [];
+  const firstAt = new Date(event.created_at || 0).getTime();
+  if (!Number.isFinite(firstAt) || firstAt <= 0) return [];
+  const deadline = firstAt + BURST_WINDOW_MS;
+  const waitMs = deadline - Date.now();
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+
+  const following = await events.find({
+    sender: event.sender,
+    sequence: { $gt: event.sequence },
+    status: 'pending',
+  }).sort({ sequence: 1 }).limit(MAX_BURST_MESSAGES - 1).toArray();
+  const selected = [];
+  let totalChars = burstText(event.payload).length;
+
+  for (const candidate of following) {
+    const createdAt = new Date(candidate.created_at || 0).getTime();
+    const text = burstText(candidate.payload);
+    if (!Number.isFinite(createdAt) || createdAt > deadline || !isBurstCandidate(candidate.payload)) break;
+    if (totalChars + text.length + 1 > MAX_BURST_TEXT_CHARS) break;
+
+    const now = new Date();
+    const claimed = await events.updateOne(
+      { _id: candidate._id, status: 'pending', next_run_at: { $lte: now } },
+      { $set: { status: 'processing', worker_id: workerId, processing_started_at: now, updated_at: now } },
+    );
+    if (!claimed.modifiedCount) break;
+    selected.push(candidate);
+    totalChars += text.length + 1;
+  }
+  return selected;
+}
+
+function mergeBurstPayload(events) {
+  if (events.length < 2) return events[0].payload;
+  const messages = events.map((event) => event.payload);
+  return {
+    ...messages[0],
+    text: { ...messages[0].text, body: messages.map(burstText).join('\n') },
+    burst_messages: messages,
+  };
 }
 
 async function enqueueWhatsAppMessage(msg) {
@@ -148,31 +209,39 @@ async function processMongoEvent(event, events) {
     );
     if (!claimed.modifiedCount) return;
 
+    let burstEvents = [];
     try {
       if (event.kind !== 'wa_message') throw new Error(`Unknown event kind: ${event.kind}`);
-      await bot.handleMessage(event.payload);
-      await events.updateOne(
-        { _id: event._id, status: 'processing', worker_id: workerId },
+      burstEvents = await collectBurstEvents(event, events);
+      const batch = [event, ...burstEvents];
+      await bot.handleMessage(mergeBurstPayload(batch));
+      await Promise.all(batch.map((item) => events.updateOne(
+        { _id: item._id, status: 'processing', worker_id: workerId },
         { $set: { status: 'done', updated_at: new Date(), last_error: null }, $unset: { worker_id: '', processing_started_at: '' } },
-      );
+      )));
     } catch (err) {
       const attempts = Number(event.attempts || 0) + 1;
       const dead = attempts >= MAX_ATTEMPTS;
       const delay = Math.min(300000, 1000 * (2 ** Math.min(attempts, 8)));
       const lastError = `${err.name || 'Error'}${err.code ? ` (${err.code})` : ''}`.slice(0, 300);
+      const retryAt = new Date(Date.now() + delay);
       await events.updateOne(
         { _id: event._id, status: 'processing', worker_id: workerId },
         {
           $set: {
             status: dead ? 'dead' : 'pending',
             attempts,
-            next_run_at: new Date(Date.now() + delay),
+            next_run_at: retryAt,
             last_error: lastError,
             updated_at: new Date(),
           },
           $unset: { worker_id: '', processing_started_at: '' },
         },
       );
+      await Promise.all(burstEvents.map((item) => events.updateOne(
+        { _id: item._id, status: 'processing', worker_id: workerId },
+        { $set: { status: 'pending', next_run_at: retryAt, updated_at: new Date() }, $unset: { worker_id: '', processing_started_at: '' } },
+      )));
       logger.error({ id: event._id, attempts, dead, err: err.name, code: err.code }, 'queue.event_failed');
     }
   } finally {

@@ -11,6 +11,7 @@ const nlu = require('./nlu');
 const intentEngine = require('./intent-engine.service');
 const followup = require('./followup');
 const memory = require('./memory');
+const memoryManager = require('./memory-manager.service');
 const knowledge = require('./knowledge');
 const records = require('./records');
 const availability = require('./availability');
@@ -81,6 +82,10 @@ function isFallbackExplanationRequest(text) {
 
 function isGreetingEcho(text) {
   return /^(?:hi|hello|hey)[!. ,]+how can i help\??(?:\s|$)/i.test(nlu.normalizeText(text));
+}
+
+function isClosingMessage(text) {
+  return /^(?:thanks|thank you|thx|bye|goodbye|that's all|that is all|no more|nothing else|never mind|nevermind|done)[!. ]*$/i.test(String(text || '').trim());
 }
 
 function fallbackFingerprint(text) {
@@ -242,7 +247,7 @@ function parseInput(msg) {
   const type = String(msg?.type || '').toLowerCase();
   const body = textValue(msg?.text);
   const quotedText = quotedTextFrom(msg);
-  const text = [quotedText, body].filter(Boolean).join('\n').trim();
+  const text = body;
 
   // Cloud API messages occasionally arrive with a body but no/odd type. Prefer the body.
   if (type === 'text' || (body && !STRUCTURED_MESSAGE_TYPES.has(type))) {
@@ -250,29 +255,29 @@ function parseInput(msg) {
   }
   if (type === 'interactive' || msg?.interactive) {
     const r = msg.interactive?.list_reply || msg.interactive?.button_reply || {};
-    return { id: r.id || null, text: (r.title || '').trim(), rawText: (r.title || '').trim(), type: 'interactive' };
+    return { id: r.id || null, text: (r.title || '').trim(), rawText: (r.title || '').trim(), quotedText, type: 'interactive' };
   }
   if (type === 'button' || msg?.button) {
     const text = (msg.button?.text || '').trim();
-    return { id: msg.button?.payload || null, text, rawText: text, type: 'button' };
+    return { id: msg.button?.payload || null, text, rawText: text, quotedText, type: 'button' };
   }
   if (type === 'audio' || type === 'voice' || msg?.audio || msg?.voice) {
     const a = msg.audio || msg.voice || {};
-    return { id: null, text: '', rawText: '', type: 'audio', mediaId: a.id, mimeType: a.mime_type || 'audio/ogg' };
+    return { id: null, text: '', rawText: '', quotedText, type: 'audio', mediaId: a.id, mimeType: a.mime_type || 'audio/ogg' };
   }
   if (type === 'image' || msg?.image) {
     const caption = (msg.image?.caption || '').trim();
-    return { id: null, text: caption, rawText: caption, type: 'image', mediaId: msg.image?.id, mimeType: msg.image?.mime_type || 'image/jpeg' };
+    return { id: null, text: caption, rawText: caption, quotedText, type: 'image', mediaId: msg.image?.id, mimeType: msg.image?.mime_type || 'image/jpeg' };
   }
   if (type === 'video' || msg?.video) {
     const caption = (msg.video?.caption || '').trim();
-    return { id: null, text: caption, rawText: caption, type: 'video', mediaId: msg.video?.id };
+    return { id: null, text: caption, rawText: caption, quotedText, type: 'video', mediaId: msg.video?.id };
   }
   if (type === 'document' || msg?.document) {
     const caption = (msg.document?.caption || '').trim();
-    return { id: null, text: caption, rawText: caption, type: 'document', mediaId: msg.document?.id };
+    return { id: null, text: caption, rawText: caption, quotedText, type: 'document', mediaId: msg.document?.id };
   }
-  return { id: null, text: '', rawText: '', type: type || 'unknown', unsupported: true, mediaType: type || msg?.type || 'unknown' };
+  return { id: null, text: '', rawText: '', quotedText, type: type || 'unknown', unsupported: true, mediaType: type || msg?.type || 'unknown' };
 }
 
 function isForwardedMessage(msg) {
@@ -361,7 +366,7 @@ function menuText() {
 
 async function sendMenu(to) {
   const result = await safeList(to, {
-    header: `✨ ${C.PROFILE.botName} ✨`,
+    header: C.PROFILE.botName,
     body: C.text.welcome,
     footer: C.PROFILE.tagline,
     button: 'View Options',
@@ -401,7 +406,9 @@ async function safeSend(to, body, options = {}) {
   const source = getCurrentUserText(to);
   const localized = options.localize === false ? ai.sanitizeReply(body) : await ai.localizeText(body, source);
   const result = await reliableText(to, localized);
-  if (options.logConversation !== false) await logConversationSafely(to, 'assistant', localized);
+  if (options.logConversation !== false) {
+    await logConversationSafely(to, 'assistant', localized, { messageId: result.waMessageIds?.[0], speaker: 'bot' });
+  }
   return result;
 }
 
@@ -412,7 +419,9 @@ async function safeButtons(to, body, buttons, options = {}) {
   const localizedButtons = buttons.map((button, index) => ({ ...button, title: strings[index + 1] }));
   const result = await wa.buttons(to, localizedBody, localizedButtons);
   if (result.ok) markReplySent();
-  if (result.ok && options.logConversation !== false) await logConversationSafely(to, 'assistant', localizedBody);
+  if (result.ok && options.logConversation !== false) {
+    await logConversationSafely(to, 'assistant', localizedBody, { messageId: result.waMessageId, speaker: 'bot' });
+  }
   return result;
 }
 
@@ -441,16 +450,29 @@ async function safeList(to, options) {
     rows,
   });
   if (result.ok) markReplySent();
-  if (result.ok) await logConversationSafely(to, 'assistant', body);
+  if (result.ok) await logConversationSafely(to, 'assistant', body, { messageId: result.waMessageId, speaker: 'bot' });
   return result;
 }
 
-async function logConversationSafely(phone, role, text) {
+async function logConversationSafely(phone, role, text, options = {}) {
   const key = String(phone);
   const now = Date.now();
   const retained = (localConversationHistory.get(key) || [])
     .filter((turn) => now - turn.createdAt <= LOCAL_CONVERSATION_TTL_MS);
-  retained.push({ role, text: redactSensitiveText(String(text || '')).slice(0, 1200), createdAt: now });
+  const messageId = options.messageId ? String(options.messageId) : null;
+  if (messageId && retained.some((turn) => turn.messageId === messageId)) return false;
+  const turnId = options.turnId || replyContext.getStore()?.turnId || null;
+  const speaker = options.speaker || (role === 'assistant' ? 'bot' : (isOwner(phone) ? 'owner' : 'customer'));
+  const source = options.source || 'text';
+  retained.push({
+    role,
+    text: redactSensitiveText(String(text || '')).slice(0, 1200),
+    createdAt: now,
+    messageId,
+    turnId,
+    speaker,
+    source,
+  });
   localConversationHistory.set(key, retained.slice(-LOCAL_CONVERSATION_MAX_TURNS));
   if (localConversationHistory.size > 3000) {
     for (const [historyPhone, turns] of localConversationHistory) {
@@ -463,34 +485,51 @@ async function logConversationSafely(phone, role, text) {
     }
   }
   try {
-    await records.recordConversation(phone, role, text);
+    await records.recordConversation(phone, role, text, { messageId, turnId, speaker, source });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'conversation.persist_failed');
   }
+  return true;
 }
 
-function localConversationContext(phone, currentText = '') {
+function localConversationTurns(phone) {
   const key = String(phone);
   const now = Date.now();
   const turns = (localConversationHistory.get(key) || [])
     .filter((turn) => now - turn.createdAt <= LOCAL_CONVERSATION_TTL_MS);
   if (!turns.length) {
     localConversationHistory.delete(key);
-    return '';
+    return [];
   }
-  const latest = turns[turns.length - 1];
-  const current = redactSensitiveText(String(currentText || '')).slice(0, 1200);
-  if (latest.role === 'user' && latest.text === current) turns.pop();
-  return turns
-    .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.text}`)
-    .join('\n')
-    .slice(-2500);
+  return turns.map((turn) => ({
+    role: turn.role,
+    content: turn.text,
+    created_at: new Date(turn.createdAt),
+    speaker: turn.speaker || (turn.role === 'assistant' ? 'bot' : 'customer'),
+    source: turn.source || 'text',
+    turn_id: turn.turnId,
+    message_id: turn.messageId,
+  }));
 }
 
-async function setCurrentUserText(phone, text) {
+async function recentConversationTurns(phone) {
+  if (!mongo.isEnabled()) return localConversationTurns(phone);
+  const rows = await records.recentConversation(phone, 60);
+  return rows.reverse().map((row) => ({
+    role: row.role,
+    content: row.text,
+    created_at: row.created_at,
+    speaker: row.speaker || (row.role === 'assistant' ? 'bot' : 'customer'),
+    source: row.source || 'text',
+    turn_id: row.turn_id,
+    message_id: row.message_id,
+  }));
+}
+
+async function setCurrentUserText(phone, text, options = {}) {
   currentUserText.set(String(phone), { text: redactSensitiveText(text).slice(0, 1200), createdAt: Date.now() });
   if (currentUserText.size > 3000) currentUserText.delete(currentUserText.keys().next().value);
-  await logConversationSafely(phone, 'user', text);
+  await logConversationSafely(phone, 'user', text, options);
 }
 
 async function reliableText(to, body) {
@@ -786,25 +825,27 @@ function faqDirectReply(text) {
   const t = nlu.normalizeText(text).toLowerCase();
   if (!t) return null;
   if (isGreetingEcho(t)) {
-    return 'I’m here to help. What would you like to know? You can ask about the owner’s listed location, work, projects, or contact details.';
+    return C.text.greeting;
   }
   if (/^(?:no|nope|nah|no thanks|no thank you|not now|nothing|i(?:'m| am) good|that's all|that is all|never mind|nevermind|ledu|vaddu|oddu|లేదు|వద్దు)[!. ]*$/iu.test(t)) {
-    return 'Okay, I’ll leave it there. Let me know if you need anything else.';
+    return 'Understood. I’ll leave it there.';
   }
   if (/^(?:ok|okay|kk|k|got it|sure|sare|avunu|సరే|అవును)[!. ]*$/iu.test(t)) {
-    return 'Got it. What can I help you with?';
+    return 'Got it.';
   }
   if (/^(?:enti(?:\s+bro)?|em(?:\s+antunav)?|emiti(?:\s+bro)?|what'?s up|how are you|ఏంటి)[?!. ]*$/iu.test(t)) {
-    return 'I’m here and ready to help. What would you like to know?';
+    return 'I’m here to help. What do you need?';
   }
   if (/^(hi|hello|hey|good morning|good afternoon|good evening)( there)?[!. ]*$/.test(t)) {
-    return 'Hi! What would you like to know? You can ask about the owner’s listed location, work, projects, or contact details.';
+    return C.text.greeting;
   }
   if (/^(?:namaskaram|namaste|నమస్కారం)[!. ]*$/iu.test(t)) {
-    return 'Namaskaram! What would you like to know? You can ask about the owner’s work, projects, or contact details.';
+    return `Namaskaram! I’m ${ownerLabel()}’s AI assistant. What can I help with?`;
   }
+  if (/^(?:thanks|thank you|thx|ధన్యవాదాలు)[!. ]*$/iu.test(t)) return 'You’re welcome!';
+  if (/^(?:bye|goodbye|see you|take care)[!. ]*$/iu.test(t)) return 'Take care!';
   if (/^(name|your name|what('s| is) your name|who are you|who is this)[?!. ]*$/.test(t)) {
-    return `I’m here to help on behalf of ${ownerLabel()}. You can ask about their work, projects, or contact details, or I can pass a message along.`;
+    return C.text.identity;
   }
   if (/^(what more|what else|tell me more|more details|more information|anything else)[?.! ]*$/.test(t)) {
     const role = profileValue(C.PROFILE.role).replace(/\s*\/\s*/g, ' and ');
@@ -816,7 +857,7 @@ function faqDirectReply(text) {
     return `I can share verified details about the owner's work or contact information, or pass a question along. What would you like to know more about?`;
   }
   if (/^(?:i want|i would like|i'd like)\s+to\s+(?:talk|chat)\s+(?:with|to)\s+you[?.! ]*$/i.test(t)) {
-    return 'Of course—what would you like to talk about? I can also pass a message to the owner if you would like to speak with them.';
+    return 'Sure. What would you like to talk about? I can also pass Nagendra a message.';
   }
   if (/\b(what do you do for work|what kind of work do you do|what is your work|what does (the )?owner do|what is the owner's (job|profession))\b/.test(t)) {
     const role = profileValue(C.PROFILE.role).replace(/\s*\/\s*/g, ' and ');
@@ -833,14 +874,12 @@ function faqDirectReply(text) {
     }
     return `${details.join(' ')} I can share more about a specific project or help with an inquiry. What would you like to know?`;
   }
-  if (/\b(what do you do(?: for me)?|what c(?:an|a)n? you do(?: for me)?|how can you help(?: me)?|what can you help me with|what services do you (?:offer|provide))\b/.test(t)) {
-    return "I answer questions about the owner's work, projects, and contact details; I can pass along a message; and I can collect appointment requests. For an appointment, send your preferred date and time — the owner must confirm it. What would help?";
-  }
+  if (/\b(what do you do(?: for me)?|what c(?:an|a)n? you do(?: for me)?|how can you help(?: me)?|what can you help me with|what services do you (?:offer|provide))\b/.test(t)) return C.text.help();
   if (/\b(privacy|delete my data|delete my info)\b/.test(t)) return null; // handled elsewhere
   if (/\b(?:where are you(?:\s+(?:located|based))?|where is the owner)\s+(?:right\s+)?now\b|\b(?:your|the owner's)\s+live location\b/i.test(t)) {
     const location = profileValue(C.PROFILE.location);
     return location
-      ? `I can’t see the owner’s live location. Their profile lists ${location}; no city or live location is available.`
+      ? `I can’t see Nagendra’s live location. His profile lists ${location}; no city or live location is available.`
       : 'I can’t see the owner’s live location, and no confirmed profile location is available.';
   }
   const locationQuestion = t.replace(/[?!.]+$/g, '').replace(/\s+(?:right\s+)?(?:now|ippudu)$/i, '').trim();
@@ -850,14 +889,14 @@ function faqDirectReply(text) {
     const location = profileValue(C.PROFILE.location);
     if (!location) return 'I don’t have confirmed location details to share. I can pass a question to the owner.';
     return /^india$/i.test(location)
-      ? 'The owner’s profile lists India; no city or live location is available.'
-      : `The owner’s profile lists ${location}; I don’t have their live location.`;
+      ? 'Nagendra’s profile lists India; no city or live location is available.'
+      : `Nagendra’s profile lists ${location}; I don’t have his live location.`;
   }
   if (/\b(phone|mobile|contact number)\b/.test(t) && t.length < 70) {
     const phone = profileValue(C.PROFILE.contact.phone);
     return phone
       ? `The owner's phone number is ${phone}.`
-      : `I don't have a verified phone number for ${ownerLabel()}. Type "message" if you would like me to ask them to contact you.`;
+      : `I don't have a verified phone number for ${ownerLabel()}. Ask me to pass a message if you would like Nagendra to contact you.`;
   }
   if (/\b(contact|email|website|phone|reach you|social)\b/.test(t) && t.length < 70) {
     const details = [
@@ -866,16 +905,16 @@ function faqDirectReply(text) {
       ['Website', profileValue(C.PROFILE.contact.website)],
     ].filter(([, value]) => value);
     if (!details.length) {
-      return `I don't have verified contact details for ${ownerLabel()} yet. Type "message" if you would like me to pass a note along.`;
+      return `I don't have verified contact details for ${ownerLabel()} yet. Ask me to pass a note along.`;
     }
-    return `Here are the contact details I have for ${ownerLabel()}:\n${details.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\nType "message" if you would like me to pass a note along.`;
+    return `Here are the contact details I have for ${ownerLabel()}:\n${details.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\nAsk me to pass a note along if you need anything else.`;
   }
   if (/\b(hours|availability|available|free time|when.*(reply|respond|available|free))\b/.test(t) && t.length < 80) {
     const configured = profileValue(C.PROFILE.availability);
     const timing = configured
       ? `${configured} `
-      : 'I check messages here as they arrive and reply as soon as I can. ';
-    return `${timing}For an appointment, send your preferred date and time; the owner must confirm the slot.`;
+      : 'I don’t have confirmed reply hours to share. ';
+    return `${timing}For an appointment, send your preferred date and time; Nagendra must confirm the slot.`;
   }
   return null;
 }
@@ -899,7 +938,7 @@ function resumeAutomatedReplies(phone) {
   localHandoffs.delete(String(phone));
 }
 
-async function handleRecordRequest(to, text) {
+async function handleRecordRequest(to, text, currentMessageId = null) {
   const source = redactSensitiveText(text).trim();
   const saveItemMatch = source.match(/^(?:save|remember|add|create)(?:\s+this)?\s+(?:a\s+)?(note|task)\s*[:\-]?\s*([\s\S]+)$/i);
   const reminderMatch = source.match(/^remind me to\s+([\s\S]+)$/i);
@@ -1001,10 +1040,14 @@ async function handleRecordRequest(to, text) {
   if (/\b(previous chat|past chat|our last chat|what did i ask|what have we discussed|conversation history)\b|pichli chat|pichli baat|humne kya baat|maine kya pucha|पिछली बातचीत|पिछली बात|मैंने क्या पूछा|हमने क्या चर्चा की/i.test(source)) {
     try {
       const rows = await records.recentConversation(to, 6);
-      const currentMessage = redactSensitiveText(source).trim().slice(0, 900);
-      const previousRows = rows[0]?.role === 'user' && rows[0].text === currentMessage ? rows.slice(1) : rows;
+      const previousRows = currentMessageId
+        ? rows.filter((row) => row.message_id !== String(currentMessageId))
+        : rows;
       const body = previousRows.length
-        ? previousRows.slice(0, 3).reverse().map((row) => `${row.role === 'user' ? 'You' : 'Me'}: ${row.text}`).join('\n')
+        ? previousRows.slice(0, 3).reverse().map((row) => {
+          const label = row.speaker === 'owner' ? ownerLabel() : (row.role === 'user' ? 'You' : 'Assistant');
+          return `${label}: ${row.text}`;
+        }).join('\n')
         : 'I don’t have any past chat records for you.';
       await safeSend(to, body);
     } catch (err) {
@@ -1396,7 +1439,7 @@ async function handleAdminRequest(to, text) {
   }
 
   if (/^(?:save|remember|add|create)(?:\s+this)?\s+(?:a\s+)?(?:note|task)\b|^(?:show|list)\s+(?:my\s+)?(?:notes|tasks)$/i.test(source)) {
-    return handleRecordRequest(to, source);
+    return handleRecordRequest(to, source, options.messageId);
   }
   return false;
 }
@@ -1468,7 +1511,17 @@ async function handleFreeform(to, text, options = {}) {
         logger.warn({ err: err.name }, 'ai_orchestrator.delegation_failed');
       }
     }
-    if (!reply) reply = await generateReplyLimited(text, to, replyOptions);
+    if (!reply) {
+      if (config.geminiApiKey && mongo.isEnabled()) {
+        try {
+          const customerMemory = await memoryManager.summarize({ phone: to, audience: 'customer', maxChars: 800 });
+          if (customerMemory) replyOptions = { ...replyOptions, customerMemory };
+        } catch (err) {
+          logger.warn({ err: err.name, code: err.code }, 'conversation.customer_memory_unavailable');
+        }
+      }
+      reply = await generateReplyLimited(text, to, replyOptions);
+    }
     if (reply) {
       const metadata = ai.getLastReplyMetadata(to);
       if (metadata?.suggestHumanHandoff) {
@@ -1714,7 +1767,12 @@ async function handleMessage(msg) {
     }
   }
 
-  return limitByKey(msg.from, () => replyContext.run({ sent: false, message: msg, correlationId: msg?.correlation_id || msg?.correlationId || null }, async () => {
+  return limitByKey(msg.from, () => replyContext.run({
+    sent: false,
+    message: msg,
+    turnId: String(msg.id || `local-${randomBytes(12).toString('hex')}`),
+    correlationId: msg?.correlation_id || msg?.correlationId || null,
+  }, async () => {
     try {
       return await handleMessageInner(msg);
     } catch (err) {
@@ -1760,10 +1818,41 @@ async function handleMessageInner(msg) {
       return;
     }
 
-    let conversationContext = '';
+    let recentTurns = [];
+    let historyUnavailable = false;
+    try {
+      recentTurns = await recentConversationTurns(to);
+    } catch (err) {
+      logger.warn({ err: err.name, code: err.code }, 'conversation.context_load_failed');
+      recentTurns = localConversationTurns(to);
+      historyUnavailable = recentTurns.length === 0;
+    }
     if (input.type !== 'audio') {
-      await setCurrentUserText(to, input.text);
-      conversationContext = localConversationContext(to, input.text);
+      const burstMessages = Array.isArray(msg.burst_messages) ? msg.burst_messages : [];
+      if (burstMessages.length > 1 && input.type === 'text') {
+        for (const burstMessage of burstMessages) {
+          const individual = parseInput(burstMessage);
+          if (individual.type !== 'text' || !individual.text) continue;
+          await setCurrentUserText(to, individual.text, {
+            messageId: burstMessage.id,
+            turnId: replyContext.getStore()?.turnId,
+            speaker: owner ? 'owner' : 'customer',
+            source: 'text',
+          });
+        }
+        currentUserText.set(String(to), { text: input.text.slice(0, 1200), createdAt: Date.now() });
+      } else {
+        await setCurrentUserText(
+          to,
+          input.type === 'image' && !input.text ? 'Sent an image' : input.text,
+          {
+            messageId: msg.id,
+            turnId: replyContext.getStore()?.turnId,
+            speaker: owner ? 'owner' : 'customer',
+            source: input.type,
+          },
+        );
+      }
     }
     await followup.cancel(to);
 
@@ -1849,7 +1938,6 @@ ${translation.slice(0, 500)}`);
         metrics.inc('messagesHandled');
         return;
       }
-      await logConversationSafely(to, 'user', input.text || 'Sent an image');
       if (owner) {
         const receipt = await ai.extractReceiptFacts(media.buffer, media.mimeType || input.mimeType);
         if (receipt?.isReceipt) {
@@ -1874,7 +1962,11 @@ ${translation.slice(0, 500)}`);
           return;
         }
       }
-      const imageReply = await ai.generateImageReply(media.buffer, media.mimeType || input.mimeType, input.text, to);
+      const imageReply = await ai.generateImageReply(media.buffer, media.mimeType || input.mimeType, input.text, {
+        recentTurns,
+        historyUnavailable,
+        quotedMessage: input.quotedText,
+      });
       if (!imageReply) {
         await safeSend(to, 'I couldn’t read the key details clearly. Please send a clearer image or type the details.');
       } else {
@@ -1884,28 +1976,12 @@ ${translation.slice(0, 500)}`);
       return;
     }
     if (input.type === 'audio') {
-      await setCurrentUserText(to, input.text);
-      conversationContext = localConversationContext(to, input.text);
-    }
-    if (mongo.isEnabled()) {
-      try {
-        const recentMessages = await records.recentConversation(to, 9);
-        const priorMessages = recentMessages.slice().reverse();
-        const latestMessage = priorMessages[priorMessages.length - 1];
-        if (latestMessage?.role === 'user' && latestMessage.text === input.text) priorMessages.pop();
-        const compactMessages = [];
-        for (const row of priorMessages) {
-          const previous = compactMessages[compactMessages.length - 1];
-          if (previous?.role === row.role && previous.text === row.text) continue;
-          compactMessages.push(row);
-        }
-        conversationContext = compactMessages
-          .map((row) => `${row.role === 'user' ? 'User' : 'Assistant'}: ${row.text}`)
-          .join('\n')
-          .slice(-2500);
-      } catch (err) {
-        logger.warn({ err: err.name, code: err.code }, 'conversation.context_load_failed');
-      }
+      await setCurrentUserText(to, input.text, {
+        messageId: msg.id,
+        turnId: replyContext.getStore()?.turnId,
+        speaker: owner ? 'owner' : 'customer',
+        source: 'voice',
+      });
     }
     const understanding = nlu.analyze(input.text);
     metrics.inc('nluClassifications');
@@ -1949,6 +2025,12 @@ ${translation.slice(0, 500)}`);
     if (input.unsupported || mediaOnly) {
       metrics.inc('messagesHandled');
       logEvent('unsupported_message', { from: maskPhone(to), mediaType: input.mediaType || input.type, messageId: msg.id || '-' });
+      return;
+    }
+
+    if (/\b(?:are you (?:a )?(?:real person|human|bot)|is this (?:a )?(?:real person|human|bot)|who am i talking to)\b/i.test(input.text)) {
+      await safeSend(to, C.text.identity);
+      metrics.inc('messagesHandled');
       return;
     }
 
@@ -2002,6 +2084,9 @@ ${translation.slice(0, 500)}`);
     }
 
     // Inside a flow, free text answers the current question; only "menu"/a menu tap breaks out.
+    if (!intent && !session && /^(?:hi|hello|hey|good morning|good afternoon|good evening|namaste|namaskaram)[!. ]*$/i.test(input.text.trim())) {
+      intent = 'greeting';
+    }
     const pricingAndBooking = !session && shadowUnderstanding.intents.some((item) => item.intent === 'pricing')
       && shadowUnderstanding.intents.some((item) => item.intent === 'appointment_request');
     if (!intent && pricingAndBooking) intent = 'multi_request_pricing_appointment';
@@ -2055,18 +2140,24 @@ ${translation.slice(0, 500)}`);
       case 'help':
         await safeSend(to, C.text.help());
         break;
+      case 'greeting':
+        await safeSend(to, C.text.greeting);
+        break;
       default: {
         const options = {
           away: !isWithinBusinessHours(),
           sentiment: understanding.sentiment,
           nlu: understanding,
-          conversationContext,
+          recentTurns,
+          historyUnavailable,
+          quotedMessage: input.quotedText,
           fallbackContext: fallbackPrompt ? { count: fallbackPrompt.count } : null,
           adminMode: owner,
+          messageId: msg.id || null,
           correlationId: msg.correlation_id || msg.correlationId || null,
         };
         outcome = await handleFreeform(to, input.text, options);
-        if (outcome !== 'human_fallback' && outcome !== 'urgent_handoff') {
+        if (outcome !== 'human_fallback' && outcome !== 'urgent_handoff' && !isClosingMessage(input.text)) {
           const followupText = await ai.localizeText('Just checking in. Let me know if you still need help.', getCurrentUserText(to));
           await followup.schedule(to, followupText);
         }

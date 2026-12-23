@@ -6,6 +6,7 @@
 const express = require('express');
 const orchestrator = require('../../services/ai-orchestrator.service');
 const decisionEngine = require('../../services/decision-engine.service');
+const knowledge = require('../../services/knowledge');
 const memoryManager = require('../../services/memory-manager.service');
 const ragRetrieval = require('../../services/rag-retrieval.service');
 const toolRegistry = require('../../services/tool-registry.service');
@@ -132,6 +133,24 @@ router.delete('/ai/memory/:id', async (req, res) => {
     if (!deleted) return res.status(404).json({ error: 'memory_not_found' });
     return res.json({ ok: true });
   } catch (err) { return errorResponse(res, err, 'memory_delete_failed'); }
+});
+
+router.get('/unanswered', async (req, res) => {
+  try {
+    return res.json(await knowledge.listUnanswered(req.query.limit));
+  } catch (err) { return errorResponse(res, err, 'unanswered_questions_unavailable'); }
+});
+
+router.post('/unanswered/:id/approve', async (req, res) => {
+  const answer = typeof req.body?.answer === 'string' ? req.body.answer.trim() : '';
+  if (!answer || answer.length > 900) return res.status(400).json({ error: 'invalid_approved_answer', maxLength: 900 });
+  try {
+    return res.json(await knowledge.approve(req.params.id, answer, 'owner_dashboard'));
+  } catch (err) {
+    if (/not found|already reviewed/i.test(err.message)) return res.status(404).json({ error: 'unanswered_question_not_found' });
+    if (/cannot be approved because it is empty/i.test(err.message)) return res.status(409).json({ error: 'unanswered_question_empty' });
+    return errorResponse(res, err, 'unanswered_question_approval_failed');
+  }
 });
 
 router.get('/ai/knowledge', async (req, res) => {

@@ -28,7 +28,12 @@ async function deliver(phone, text, followupId = null) {
   const result = await wa.sendFollowUp(phone, text || undefined);
   if (!result.ok) throw Object.assign(new Error('WhatsApp follow-up delivery failed'), { code: result.status || result.error || 'send_failed' });
   try {
-    await records.recordConversation(phone, 'assistant', text || 'Just checking in. Let me know if you still need help.');
+    await records.recordConversation(phone, 'assistant', text || 'Just checking in. Let me know if you still need help.', {
+      messageId: result.waMessageIds?.[0],
+      turnId: followupId ? `followup:${followupId}` : null,
+      speaker: 'bot',
+      source: 'followup',
+    });
   } catch (err) {
     logger.error({ err: err.name, code: err.code }, 'conversation.persist_failed');
   }

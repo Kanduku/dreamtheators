@@ -28,6 +28,9 @@ class Collection {
   async findOne(filter) { return this.rows.find((row) => matches(row, filter)) || null; }
 
   async insertOne(document) {
+    if (document.message_id && this.rows.some((row) => row.message_id === document.message_id)) {
+      throw Object.assign(new Error('duplicate key'), { code: 11000 });
+    }
     this.rows.push({ ...document });
     return { insertedId: document._id };
   }
@@ -104,8 +107,20 @@ test('Mongo record services scope notes, preferences, conversations, orders, and
 
     await records.savePreference('user-a', 'Prefers short replies');
     assert.deepEqual(await records.getPreferences('user-a'), ['Prefers short replies']);
-    await records.recordConversation('user-a', 'user', 'Where is order A123?');
-    assert.equal((await records.recentConversation('user-a')).length, 1);
+    assert.equal(await records.recordConversation('user-a', 'user', 'Where is order A123?', {
+      messageId: 'wamid.history-1',
+      turnId: 'turn-1',
+      speaker: 'customer',
+      source: 'text',
+    }), true);
+    assert.equal(await records.recordConversation('user-a', 'user', 'Where is order A123?', {
+      messageId: 'wamid.history-1',
+      turnId: 'turn-1',
+    }), false);
+    const recent = await records.recentConversation('user-a');
+    assert.equal(recent.length, 1);
+    assert.equal(recent[0].message_id, 'wamid.history-1');
+    assert.equal(recent[0].speaker, 'customer');
 
     await collections.get('orders').insertOne({ _id: 'A123', phone: 'user-a', status: 'shipped' });
     await collections.get('orders').insertOne({ _id: 'A123', phone: 'user-b', status: 'delivered' });

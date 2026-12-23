@@ -13,6 +13,7 @@ const { createApp } = require('../src/app');
 const webhook = require('../src/routes/webhook');
 const queue = require('../src/services/queue');
 const C = require('../src/data/content');
+const faq = require('../src/data/faq');
 const bot = require('../src/services/bot');
 const { keywordIntent } = bot;
 const wa = require('../src/services/whatsapp');
@@ -398,7 +399,8 @@ test('AI prompt matches the user language and keeps professional boundaries', ()
   assert.equal(config.geminiModel, ai._test.DEFAULT_MODEL);
   assert.equal(ai._test.DEFAULT_MODEL, 'gemini-3.6-flash');
   const prompt = ai._test.systemPrompt();
-  assert.match(prompt, /representing the owner of this WhatsApp number/i);
+  assert.match(prompt, /disclosed AI assistant/i);
+  assert.match(prompt, /Never claim to be the owner or a human/i);
   assert.match(prompt, /Reply in the language and tone of the user’s latest message/i);
   assert.match(prompt, /Understand mixed-language messages/i);
   assert.match(prompt, /explicitly requests a different reply language/i);
@@ -418,7 +420,11 @@ test('AI prompt matches the user language and keeps professional boundaries', ()
   assert.match(nluPrompt, /do not expose the internal intent label/i);
   const retryPrompt = ai._test.systemPrompt('', { fallbackContext: { count: 1 } });
   assert.match(retryPrompt, /previous reply did not resolve this topic/i);
-  const payload = ai._test.buildPayload('What does it cost and can I book?', '911234567890');
+  const customerMemoryPrompt = ai._test.systemPrompt('', { customerMemory: 'preferred_language: Telugu' });
+  assert.match(customerMemoryPrompt, /Verified customer-accessible memory/i);
+  assert.match(customerMemoryPrompt, /preferred_language: Telugu/);
+  assert.match(customerMemoryPrompt, /latest correction overrides stored memory/i);
+  const payload = ai._test.buildPayload('What does it cost and can I book?');
   assert.equal(payload.generationConfig.responseMimeType, 'application/json');
 });
 
@@ -460,24 +466,49 @@ test('language hint asks Gemini to match the latest user language', () => {
   assert.match(prompt, /Never repeat passwords, one-time codes, or full payment details/i);
 });
 
-test('chat memory keeps recent context and expires old threads', () => {
-  const phone = '911111111111';
-  ai._test.clearHistory(phone);
-  for (let i = 0; i < ai._test.MAX_HISTORY + 5; i += 1) {
-    ai._test.remember(phone, i % 2 ? 'assistant' : 'user', 'msg-' + i);
-  }
-  const recent = ai._test.getHistory(phone);
-  assert.equal(recent.length, ai._test.MAX_HISTORY);
-  assert.equal(recent[0].content, 'msg-5');
-  assert.equal(recent[recent.length - 1].content, 'msg-' + (ai._test.MAX_HISTORY + 4));
-  ai._test.clearHistory(phone);
+test('Gemini context uses native roles, preserves repeated messages, timestamps, and whole turns', () => {
+  const now = Date.now();
+  const repeated = 'Price?';
+  const recentTurns = [
+    { role: 'user', speaker: 'customer', content: repeated, created_at: new Date(now - 2 * 86400000) },
+    { role: 'assistant', speaker: 'bot', content: 'I need to check the approved price.', created_at: new Date(now - 2 * 86400000) },
+    { role: 'user', speaker: 'customer', content: repeated, created_at: new Date(now - 5 * 60000) },
+    { role: 'assistant', speaker: 'owner', content: 'I will confirm the current price.', created_at: new Date(now - 5 * 60000) },
+  ];
+  const payload = ai._test.buildPayload('Is it confirmed?', { recentTurns });
+  const context = payload.contents.slice(0, -1);
+  assert.deepEqual(context.map((item) => item.role), ['user', 'model', 'user', 'model']);
+  assert.equal(context.filter((item) => item.parts[0].text.includes(repeated)).length, 2);
+  assert.match(context[0].parts[0].text, /Customer, 2 days ago/);
+  assert.match(context[3].parts[0].text, /Owner, 5 minutes ago/);
+  assert.equal(payload.contents.at(-1).parts[0].text, 'Is it confirmed?');
+  assert.doesNotMatch(payload.system_instruction.parts[0].text, /Price\?/);
+
+  const greeting = ai._test.buildPayload('Hi!', { recentTurns });
+  assert.equal(greeting.contents.length, 1);
+
+  const oversized = Array.from({ length: 6 }, (_, index) => [
+    { role: 'user', content: `start-${index}-` + 'u'.repeat(1200), created_at: new Date(now - (6 - index) * 60000) },
+    { role: 'assistant', content: `end-${index}-` + 'a'.repeat(1200), created_at: new Date(now - (6 - index) * 60000) },
+  ]).flat();
+  const selected = ai._test.selectRecentTurns(oversized, 'yes', now);
+  assert.ok(selected.length < oversized.length);
+  assert.ok(selected.every((item) => item.parts[0].text.includes('start-') || item.parts[0].text.includes('end-')));
+  assert.ok(selected.every((item) => item.parts[0].text.length > 1200));
 });
 
 test('content exposes personal profile and menu', () => {
   assert.equal(typeof C.PROFILE.ownerName, 'string');
   assert.ok(C.menuRows.some((r) => r.id === 'about'));
   assert.ok(C.menuRows.some((r) => r.id === 'message'));
-  assert.match(C.text.about(), /ABOUT/);
+  assert.ok(C.menuRows.every((row) => !/[👤🚀📇✉️❓🤖]/u.test(row.title)));
+  assert.match(C.text.about(), /Nagendra/);
+  assert.doesNotMatch(C.text.about(), /Your Name|Project One|Usually replies within a few hours/i);
+  assert.match(C.text.identity, /AI assistant on Nagendra’s WhatsApp/i);
+  assert.match(C.text.help(), /Nagendra confirms availability/i);
+  assert.doesNotMatch(C.text.help(), /Please choose an option below|How may I assist you|Thank you for reaching out/i);
+  assert.match(faq.buildFaqContext(), /I don’t have confirmed reply hours to share/i);
+  assert.doesNotMatch(faq.buildFaqContext(), /Your Name|Project One|Developer \/ Creator|usually replies within a few hours/i);
   const issues = C.getProfileIssues();
   assert.ok(Array.isArray(issues));
   assert.ok(issues.length > 0); // placeholders should be detected
