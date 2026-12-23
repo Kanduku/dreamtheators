@@ -82,7 +82,7 @@ test('event catalog validates payloads, redacts secrets, and is idempotent under
     const first = await eventEngine.publish('booking.confirmed', {
       phone: '919876543210',
       booking_id: 'BKG-1',
-      note: 'Token EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      note: 'Dummy secret-like fixture value for schema stripping test',
     }, { idempotencyKey: 'test-booking-1', correlationId: 'cor-123', source: 'test' });
     const second = await eventEngine.publish('booking.confirmed', { phone: '919876543210', booking_id: 'BKG-1' }, { idempotencyKey: 'test-booking-1' });
 

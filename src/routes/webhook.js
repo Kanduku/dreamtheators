@@ -8,6 +8,7 @@ const metrics = require('../services/metrics');
 const { verifySignature } = require('../utils/signature');
 const queue = require('../services/queue');
 const mongo = require('../services/mongo');
+const observability = require('../services/observability.service');
 
 const router = express.Router();
 
